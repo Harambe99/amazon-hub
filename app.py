@@ -123,14 +123,37 @@ async def upload(admin: str = Form(...), file: UploadFile = File(...),
 
 # ---------------------------------------------------------------- settings
 
+def _num(v: str, field: str) -> float:
+    """
+    Accept what a browser might actually send. A comma-decimal locale renders
+    0.25 in a number input as "0,25" and some browsers post it that way, so a
+    bare float() would blow up on a value the user never typed.
+    """
+    t = str(v).strip().replace(",", ".")
+    try:
+        return float(t)
+    except ValueError:
+        raise HTTPException(400, f"{field} must be a number, got {v!r}")
+
+
 @app.post("/api/settings")
-async def settings(admin: str = Form(...), baseline_monthly: float = Form(None),
-                   commission_pct: float = Form(None)):
+async def settings(admin: str = Form(...), baseline_monthly: str = Form(None),
+                   commission_pct: str = Form(None)):
     require_admin(admin)
     if baseline_monthly is not None:
-        store.set_setting("baseline_monthly", float(baseline_monthly))
+        b = _num(baseline_monthly, "baseline_monthly")
+        if b < 0:
+            raise HTTPException(400, "baseline cannot be negative")
+        store.set_setting("baseline_monthly", b)
     if commission_pct is not None:
-        store.set_setting("commission_pct", float(commission_pct))
+        c = _num(commission_pct, "commission_pct")
+        # Tolerate a percent typed as 25 rather than 0.25 — the UI sends the
+        # fraction, but a hand-crafted request should not silently set 2500%.
+        if c > 1:
+            c = c / 100
+        if not 0 <= c <= 1:
+            raise HTTPException(400, "commission must be between 0 and 100%")
+        store.set_setting("commission_pct", c)
     return {"ok": True, "settings": store.load()["settings"]}
 
 

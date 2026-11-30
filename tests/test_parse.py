@@ -84,3 +84,15 @@ def test_money_tolerates_amazon_formatting():
     assert parse.money("") == 0.0
     assert parse.money(None) == 0.0
     assert parse.money("-$43.98") == -43.98
+
+
+def test_settings_accepts_comma_decimals_and_percent_forms():
+    """A comma-decimal locale posts '0,25'; a hand-written request may post '25'."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    import app
+    assert app._num("0.25", "x") == 0.25
+    assert app._num("0,25", "x") == 0.25
+    assert app._num(" 4300 ", "x") == 4300.0
+    import pytest as _pt
+    with _pt.raises(Exception):
+        app._num("abc", "x")

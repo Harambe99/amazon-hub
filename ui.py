@@ -104,14 +104,15 @@ code{background:#EFE5D2;padding:1px 6px;border-radius:5px;font-size:12px}
 .chip:hover{background:#E2D5BE;color:var(--ink)}
 input[type=date]{font:inherit;font-size:13px;padding:6px 9px;border:1px solid var(--line);
   border-radius:9px;background:#fff;color:var(--ink)}
-details.up{background:var(--panel);border:1px solid var(--line);
-  border-radius:var(--r);padding:0;margin-top:16px}
-details.up>summary{cursor:pointer;padding:11px 15px;font-size:13.5px;font-weight:600;
-  list-style:none}
-details.up>summary::-webkit-details-marker{display:none}
-details.up>summary::before{content:"▸ ";color:var(--mango)}
-details.up[open]>summary::before{content:"▾ "}
-details.up .body{padding:0 15px 15px}
+.up{display:block;background:var(--panel);border:1px solid var(--line);
+  border-left:3px solid var(--mango);border-radius:var(--r);margin-top:16px}
+.uphead{padding:12px 16px 0;font-size:14px;font-weight:700;letter-spacing:.01em;
+  display:flex;align-items:center;gap:8px}
+.updot{width:7px;height:7px;border-radius:50%;background:var(--mango);
+  display:inline-block}
+.up .body{padding:8px 16px 16px}
+.up .row{align-items:flex-end}
+.up input[type=file]{padding:7px 9px;background:#FBF7EE}
 </style>
 
 <header>
@@ -374,8 +375,9 @@ function viewAtt(root){
 /* ---------------- admin strip ---------------- */
 function drawAdminBar(){
   const host=$("#adminbar"); if(host.dataset.done)return; host.dataset.done="1";
-  const det=el("details",{class:"up"});
-  det.append(el("summary",null,"Upload exports &amp; settings"));
+  const det=el("section",{class:"up open"});
+  det.append(el("div",{class:"uphead"},
+    "<span class=updot></span>Upload exports"));
   const b=el("div",{class:"body"});
 
   b.append(el("div",{class:"sub",style:"margin-bottom:10px"},
@@ -422,15 +424,17 @@ function drawAdminBar(){
   b.append(el("div",{style:"border-top:1px solid var(--line);margin:14px 0 12px"}));
   const r2=el("div",{class:"row"});
   const bb=el("input",{type:"number",step:"1",value:DATA.settings.baseline_monthly});
-  const cc=el("input",{type:"number",step:"0.01",value:DATA.settings.commission_pct});
+  const cc=el("input",{type:"number",step:"1",min:"0",max:"100",
+                       value:Math.round((DATA.settings.commission_pct||0)*100)});
   const sb=el("button",{class:"go"},"Save");
   const q1=el("div"); q1.append(el("label",null,"Baseline $/month")); q1.append(bb);
-  const q2=el("div"); q2.append(el("label",null,"Commission (0.25 = 25%)")); q2.append(cc);
+  const q2=el("div"); q2.append(el("label",null,"Commission %")); q2.append(cc);
   r2.append(q1,q2,sb); b.append(r2);
   const so=el("div",{style:"margin-top:8px"}); b.append(so);
   sb.onclick=async()=>{
     const fd=new FormData(); fd.append("admin",TOKEN);
-    fd.append("baseline_monthly",bb.value); fd.append("commission_pct",cc.value);
+    fd.append("baseline_monthly",bb.value);
+    fd.append("commission_pct",String(Number(cc.value)/100));
     const r=await fetch("/api/settings",{method:"POST",body:fd});
     so.innerHTML=r.ok?'<span class=ok>✓ saved</span>':'<span class=er>failed</span>';
     if(r.ok)await load();
