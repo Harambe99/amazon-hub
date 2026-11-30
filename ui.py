@@ -254,7 +254,7 @@ function viewInc(root){
         el("td",null,`<div class=bar><i style="width:${(r.sales/mx*100).toFixed(1)}%"></i></div>`));
       tb.append(tr);
     });
-    t.append(tb); root.append(el("div",{class:"wrap"})).lastChild.append(t);
+    t.append(tb); {const _w=el("div",{class:"wrap"});_w.append(t);root.append(_w);}
   }
 }
 
@@ -304,7 +304,7 @@ function viewAtt(root){
    m(t.sales),m(t.aov),m(t.rev_per_click),m(t.brb)]
     .forEach(v=>tr.append(el("td",null,v)));
   tb.append(tr); tbl.append(tb);
-  root.append(el("div",{class:"wrap"})).lastChild.append(tbl);
+  {const _w=el("div",{class:"wrap"});_w.append(tbl);root.append(_w);}
 
   const asins=new Set(DATA.rows.map(r=>r.asin).filter(Boolean));
   if(asins.size===1 && DATA.rows.length>1){
@@ -325,7 +325,7 @@ function viewAtt(root){
        `<div class=bar><i style="width:${(r.sales/mx*100).toFixed(1)}%"></i></div>`]
         .forEach(v=>tr.append(el("td",null,v)));
       b3.append(tr);});
-    t3.append(b3); root.append(el("div",{class:"wrap"})).lastChild.append(t3);
+    t3.append(b3); {const _w=el("div",{class:"wrap"});_w.append(t3);root.append(_w);}
   }
 
   const dd=DATA.range.attribution_days_with_data, nd=DATA.range.days;
@@ -350,7 +350,7 @@ function viewAtt(root){
       [x.label,x.start,x.end,i0(x.n),i0(x.clicks),m(x.sales)]
         .forEach(v=>tr.append(el("td",null,v)));
       b4.append(tr);});
-    t4.append(b4); root.append(el("div",{class:"wrap"})).lastChild.append(t4);
+    t4.append(b4); {const _w=el("div",{class:"wrap"});_w.append(t4);root.append(_w);}
   }
 
   if(DATA.tags.length){
@@ -367,7 +367,7 @@ function viewAtt(root){
         .forEach(v=>tr.append(el("td",null,v)));
       b2.append(tr);
     });
-    t2.append(b2); root.append(el("div",{class:"wrap"})).lastChild.append(t2);
+    t2.append(b2); {const _w=el("div",{class:"wrap"});_w.append(t2);root.append(_w);}
   }
 }
 

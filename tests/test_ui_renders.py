@@ -1,0 +1,144 @@
+"""
+Render test for the single page.
+
+Why this exists: the page shipped once with a missing table. `root.append(x)`
+returns undefined in the DOM, so `root.append(el(...)).lastChild.append(t)` threw
+a TypeError at runtime and the table silently never appeared. The syntax was
+perfectly valid, so `node --check` passed and the bug reached production.
+
+Checking syntax is not enough. This executes the real render functions against a
+DOM stub in Node, with realistic data, and fails on any thrown error. It will not
+catch a visual bug, but it catches anything that throws while drawing.
+"""
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import ui  # noqa: E402
+
+NODE = shutil.which("node")
+pytestmark = pytest.mark.skipif(NODE is None, reason="node not installed")
+
+# Shaped like a real /api/data response, with every branch populated so the
+# tables, notes and totals all get exercised.
+SAMPLE = {
+    "ok": True,
+    "settings": {"baseline_monthly": 1000.0, "commission_pct": 0.2},
+    "range": {"start": "2026-01-01", "end": "2026-01-03", "days": 3,
+              "bounds": {"min": "2026-01-01", "max": "2026-01-03"},
+              "attribution_days_with_data": 2},
+    "rows": [
+        {"adgroup": "g1", "channel": "Social", "publisher": "Facebook",
+         "clicks": 100, "dpv": 60, "atc": 20, "purchases": 5, "sales": 250.0,
+         "brb": 10.0, "click_to_dpv": 0.6, "dpv_to_atc": 0.33,
+         "atc_to_purchase": 0.25, "cvr": 0.05, "aov": 50.0, "rev_per_click": 2.5,
+         "asin": "B0TESTASIN", "dest_url": "https://example.com/dp/B0TESTASIN",
+         "tag_id": "AAAA1111"},
+        {"adgroup": "g2", "channel": "Social", "publisher": "Facebook",
+         "clicks": 0, "dpv": 0, "atc": 0, "purchases": 0, "sales": 0.0, "brb": 0.0,
+         "click_to_dpv": None, "dpv_to_atc": None, "atc_to_purchase": None,
+         "cvr": None, "aov": None, "rev_per_click": None,
+         "asin": "B0TESTASIN", "dest_url": "https://example.com/dp/B0TESTASIN",
+         "tag_id": "BBBB2222"},
+    ],
+    "total": {"adgroup": "TOTAL", "clicks": 100, "dpv": 60, "atc": 20,
+              "purchases": 5, "sales": 250.0, "brb": 10.0, "click_to_dpv": 0.6,
+              "dpv_to_atc": 0.33, "atc_to_purchase": 0.25, "cvr": 0.05,
+              "aov": 50.0, "rev_per_click": 2.5},
+    "series": [{"date": "2026-01-01", "clicks": 60, "purchases": 3, "sales": 150.0},
+               {"date": "2026-01-02", "clicks": 40, "purchases": 2, "sales": 100.0}],
+    "incremental": {"total_sales": 900.0, "baseline_monthly": 1000.0,
+                    "baseline_pro_rata": 100.0, "incremental": 800.0,
+                    "uplift_pct": 8.0, "days": 3, "attributed_sales": 250.0,
+                    "attributed_share_of_incremental": 0.3125,
+                    "commission_due": 160.0, "commission_pct": 0.2,
+                    "sales_days_with_data": 3},
+    "sales_days": [{"date": "2026-01-01", "sales": 300.0},
+                   {"date": "2026-01-02", "sales": 300.0},
+                   {"date": "2026-01-03", "sales": 300.0}],
+    "tags": [{"adgroup": "g1", "channel": "Social", "publisher": "Facebook",
+              "tag_id": "AAAA1111", "asin": "B0TESTASIN",
+              "dest_url": "https://example.com/dp/B0TESTASIN"}],
+    "snapshots": [{"key": "k", "label": "MTD", "start": "2026-01-01",
+                   "end": "2026-01-31", "uploaded": "2026-01-31T00:00:00+00:00",
+                   "n": 2, "sales": 900.0, "clicks": 400}],
+    "uploads": [{"when": "2026-01-03T10:00:00+00:00", "kind": "ADGROUPS",
+                 "file": "x.csv", "rows": 2, "detail": "day 2026-01-03"}],
+    "has_sales": True, "has_attribution": True, "any_data": True,
+}
+
+HARNESS = r"""
+// Minimal DOM stub. append() deliberately returns undefined, exactly as the real
+// DOM does — that is the behaviour the production bug relied on being different.
+function mkEl(tag){
+  const n = {
+    tagName:(tag||"div").toUpperCase(), children:[], attrs:{}, style:{}, dataset:{},
+    _html:"", _text:"", hidden:false, classList:{add(){},remove(){},toggle(){}},
+    setAttribute(k,v){this.attrs[k]=v;}, getAttribute(k){return this.attrs[k];},
+    removeAttribute(k){delete this.attrs[k];},
+    append(...kids){ kids.forEach(k=>this.children.push(k)); },   // returns undefined
+    appendChild(k){ this.children.push(k); return k; },
+    addEventListener(){}, onclick:null, onchange:null,
+    get innerHTML(){return this._html;}, set innerHTML(v){this._html=v; this.children=[];},
+    get textContent(){return this._text;}, set textContent(v){this._text=v;},
+    get lastChild(){return this.children[this.children.length-1];},
+    querySelector(){return null;}, querySelectorAll(){return [];},
+    get files(){return [];}, value:"",
+  };
+  return n;
+}
+const REG = {};
+global.document = {
+  createElement: mkEl,
+  querySelector(sel){ return REG[sel] || (REG[sel] = mkEl("div")); },
+  querySelectorAll(){ return []; },
+  addEventListener(){},
+};
+global.window = { addEventListener(){}, location:{search:""} };
+global.FormData = function(){ this.append=function(){}; };
+global.fetch = async () => ({ ok:true, status:200, json: async () => SAMPLE_DATA });
+global.SAMPLE_DATA = __SAMPLE__;
+
+__SCRIPT__
+
+// Drive both tabs with real data, and the admin strip.
+DATA = SAMPLE_DATA;
+RANGE = {start:DATA.range.start, end:DATA.range.end};
+const problems = [];
+for (const v of ["inc","att"]) {
+  try { VIEW = v; render(); } catch (e) { problems.push(v + ": " + e.message); }
+}
+try { const h = document.querySelector("#adminbar"); h.dataset.done=""; drawAdminBar(); }
+catch (e) { problems.push("adminbar: " + e.message); }
+
+if (problems.length) { console.error("RENDER ERRORS:\n" + problems.join("\n")); process.exit(1); }
+console.log("OK");
+"""
+
+
+def _script() -> str:
+    html = ui.page(token="TESTTOKEN", admin=True)
+    return re.search(r"<script>(.*)</script>", html, re.S).group(1)
+
+
+def test_both_tabs_render_without_throwing(tmp_path):
+    js = (HARNESS
+          .replace("__SAMPLE__", json.dumps(SAMPLE))
+          .replace("__SCRIPT__", _script()))
+    f = tmp_path / "render.js"
+    f.write_text(js)
+    r = subprocess.run([NODE, str(f)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, f"render threw:\n{r.stderr or r.stdout}"
+    assert "OK" in r.stdout
+
+
+def test_placeholders_are_substituted():
+    html = ui.page(token="TESTTOKEN", admin=True)
+    assert "__TOKEN__" not in html and "__ADMIN__" not in html
+    assert "TESTTOKEN" in html
