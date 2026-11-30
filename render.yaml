@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: nb-amazon-hub
+    runtime: python
+    plan: starter            # free plan has no disk; uploads must survive a restart
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: AGENCY_TOKEN
+        sync: false
+      - key: DATA_STORE_PATH
+        value: /var/data/nb-amazon-hub.json
