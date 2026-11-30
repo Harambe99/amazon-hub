@@ -84,6 +84,8 @@ function mkEl(tag){
     removeAttribute(k){delete this.attrs[k];},
     append(...kids){ kids.forEach(k=>this.children.push(k)); },   // returns undefined
     appendChild(k){ this.children.push(k); return k; },
+    replaceChildren(...kids){ this.children = kids.slice(); },     // returns undefined
+    remove(){}, contains(){return false;}, focus(){}, closest(){return null;},
     addEventListener(){}, onclick:null, onchange:null,
     get innerHTML(){return this._html;}, set innerHTML(v){this._html=v; this.children=[];},
     get textContent(){return this._text;}, set textContent(v){this._text=v;},
@@ -94,8 +96,14 @@ function mkEl(tag){
   return n;
 }
 const REG = {};
+// body carries data-token / data-admin — the page reads the token from there
+// rather than interpolating it into script text, so the stub must provide it.
+const BODY = mkEl("body");
+BODY.dataset.token = "tok-from-attribute";
+BODY.dataset.admin = "1";
 global.document = {
   createElement: mkEl,
+  body: BODY,
   querySelector(sel){ return REG[sel] || (REG[sel] = mkEl("div")); },
   querySelectorAll(){ return []; },
   addEventListener(){},
@@ -107,15 +115,16 @@ global.SAMPLE_DATA = __SAMPLE__;
 
 __SCRIPT__
 
-// Drive both tabs with real data, and the admin strip.
+// Drive both tabs with real data, plus every chrome panel that draws from it.
 DATA = SAMPLE_DATA;
 RANGE = {start:DATA.range.start, end:DATA.range.end};
 const problems = [];
 for (const v of ["inc","att"]) {
   try { VIEW = v; render(); } catch (e) { problems.push(v + ": " + e.message); }
 }
-try { const h = document.querySelector("#adminbar"); h.dataset.done=""; drawAdminBar(); }
-catch (e) { problems.push("adminbar: " + e.message); }
+for (const fn of ["drawFresh","drawRanger","drawCoverage","drawAlerts","drawUpload"]) {
+  try { eval(fn)(); } catch (e) { problems.push(fn + ": " + e.message); }
+}
 
 if (problems.length) { console.error("RENDER ERRORS:\n" + problems.join("\n")); process.exit(1); }
 console.log("OK");

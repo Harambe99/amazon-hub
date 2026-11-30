@@ -1,5 +1,6 @@
 """Parser tests. Fixtures mirror the SHAPE of the Amazon exports; every
 identifier and amount here is invented."""
+import pytest
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -96,3 +97,35 @@ def test_settings_accepts_comma_decimals_and_percent_forms():
     import pytest as _pt
     with _pt.raises(Exception):
         app._num("abc", "x")
+
+
+def test_text_in_a_money_column_raises_instead_of_booking_zero():
+    """
+    An earlier money() stripped every non-digit character, so a revenue cell
+    reading 'Not available' became 0.0 and '1e999' became 1999.0 — silent
+    understatement in the exact column an invoice is built from. Each of these
+    must raise so the upload fails loudly instead of quietly losing money.
+    """
+    import parse
+    for bad in ["abc", "NaN", "Infinity", "1e999", "Not available",
+                "12-34-56", "9" * 400]:
+        with pytest.raises(parse.ParseError):
+            parse.money(bad, field="sales")
+
+
+def test_real_currency_formats_still_parse():
+    """The strictness above must not reject the formats Amazon actually emits."""
+    import parse
+    cases = {
+        "$1,234.56": 1234.56,   # US
+        "1.234,56": 1234.56,    # MX / BR decimal comma
+        "R$ 1.234,56": 1234.56, # BR with symbol
+        "USD 55.10": 55.10,     # ISO code prefix
+        "(43.98)": -43.98,      # accounting negative
+        "-$43.98": -43.98,
+        "$0.00": 0.0,
+        "--": 0.0,              # Amazon's blank marker
+        "n/a": 0.0,
+    }
+    for raw, want in cases.items():
+        assert parse.money(raw, field="sales") == want, raw
