@@ -226,6 +226,35 @@ input:disabled,select:disabled{opacity:.4;background:var(--surface-3)}
 .up[open]>summary{border-bottom:1px solid var(--line)}
 .up .body{padding:var(--s4)}
 
+/* ---- revenue calendar ---- */
+.cal{margin-bottom:var(--s4)}
+.cal__h{display:flex;align-items:baseline;gap:var(--s3);margin-bottom:var(--s2)}
+.cal__h b{font:650 var(--t-n1)/1 var(--f-ui);letter-spacing:-.01em}
+.cal__t{font-size:var(--t-xs);color:var(--ink-3)}
+.cal__g{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:1px;
+ background:var(--line);border:1px solid var(--line);border-radius:var(--r);
+ overflow:hidden}
+.cal__w{background:var(--surface-2);padding:5px 7px;font-size:var(--t-cap);
+ letter-spacing:.09em;text-transform:uppercase;color:var(--ink-3);
+ font-weight:650;text-align:center}
+.cal__pad{background:var(--surface-3);min-height:58px}
+.cal__d{position:relative;background:var(--surface);min-height:58px;
+ padding:5px 7px;display:flex;flex-direction:column;justify-content:space-between}
+.cal__n{position:relative;z-index:1;font-size:var(--t-xs);color:var(--ink-2);
+ font-weight:650}
+.cal__v{position:relative;z-index:1;font-size:var(--t-sm);font-weight:650;
+ letter-spacing:-.01em}
+/* The wash sits under the text rather than tinting it, so a dark cell stays
+   as readable as a pale one. */
+.cal__f{position:absolute;inset:0;background:var(--accent);pointer-events:none}
+.cal__d.is-void{background:var(--hatch-void)}
+.cal__d.is-void .cal__v{color:var(--ink-4);font-weight:400}
+.cal__d.is-zero .cal__v{color:var(--ink-3)}
+@media (max-width:700px){
+  .cal__d,.cal__pad{min-height:48px}
+  .cal__v{font-size:var(--t-xs)}
+}
+
 @media (max-width:900px){
   .sheet{grid-template-columns:1fr}
   .fun{grid-template-columns:repeat(2,1fr)}
@@ -315,6 +344,9 @@ function frag(){ return document.createDocumentFragment(); }
 const m = n => (n == null || n === "" || !isFinite(n)) ? "—"
   : (n < 0 ? "−" : "") + "$" + Math.abs(n).toLocaleString("en-US",
       {minimumFractionDigits:2, maximumFractionDigits:2});
+const money0 = n => (n == null || !isFinite(n)) ? "\u2014"
+  : (n < 0 ? "\u2212" : "") + "$" + Math.round(Math.abs(Number(n)))
+      .toLocaleString("en-US");
 const i0 = n => (n == null || !isFinite(n)) ? "—" : Number(n).toLocaleString("en-US");
 const pc = n => (n == null || !isFinite(n)) ? "—" : (n*100).toFixed(1) + "%";
 
@@ -790,33 +822,71 @@ function viewInc(root){
 
   if (DATA.sales_days.length){
     root.append(el("h2", null, "Revenue by day"));
-    const days = eachDay(DATA.range.start, DATA.range.end);
-    const map = new Map(DATA.sales_days.map(x => [x.date, x.sales]));
-    const mx = Math.max(1, ...DATA.sales_days.map(x => x.sales));
-    const tbl = el("table", {class:"grid"});
-    const th = el("tr");
-    ["Date","Revenue",""].forEach(h => th.append(el("th", null, h)));
-    add(tbl, add(el("thead"), th));
-    const body = el("tbody");
-    days.forEach(dy => {
-      const v = map.get(dy), has = v !== undefined;
-      const tr = el("tr");
-      add(tr, el("td", {"data-k":"Date"}, shortDate(dy)));
-      const cell = el("td", {"data-k":"Revenue", class:"n"},
-                      has ? m(v) : "not uploaded");
-      if (!has) cell.classList.add("muted");
-      add(tr, cell);
-      const bc = el("td", {"data-k":""});
-      if (!has){ bc.append(el("span", {class:"chip chip--void"}, "no data")); }
-      else if (v === 0){ bc.append(el("span", {class:"tick", title:"a measured zero"})); }
-      else { const b = el("span", {class:"bar2"});
-             const i = el("i"); i.style.width = (v/mx*100).toFixed(1) + "%";
-             b.append(i); bc.append(b); }
-      add(tr, bc); body.append(tr);
-    });
-    add(tbl, body);
-    root.append(add(el("div", {class:"wrap"}), tbl));
+    root.append(calendar(DATA.range.start, DATA.range.end,
+                         new Map(DATA.sales_days.map(x => [x.date, x.sales]))));
   }
+}
+
+/* A month grid, not a list. Thirty rows of dates tell you nothing at a glance;
+   a calendar shows the shape of the month and makes a missing day a hole you
+   can see rather than a line you have to look for. */
+function calendar(start, end, map){
+  const host = el("div");
+  const vals = [...map.values()].filter(v => v > 0);
+  const mx = vals.length ? Math.max(...vals) : 0;
+  const months = [];
+  for (const dy of eachDay(monthStart(start), end)) {
+    const k = dy.slice(0, 7);
+    if (!months.length || months[months.length-1].k !== k)
+      months.push({k, days: []});
+    months[months.length-1].days.push(dy);
+  }
+  months.forEach(mo => {
+    const wrap = el("section", {class:"cal"});
+    const first = mo.k + "-01";
+    const d0 = new Date(first + "T00:00:00Z");
+    const title = d0.toLocaleDateString("en-GB",
+      {month:"long", year:"numeric", timeZone:"UTC"});
+    const inMonth = mo.days.filter(d => map.has(d));
+    const sum = inMonth.reduce((a,d) => a + map.get(d), 0);
+    const head = el("div", {class:"cal__h"});
+    add(head, el("b", null, title),
+        el("span", {class:"cal__t num"},
+           m(sum) + "  \u00b7  " + inMonth.length + " of " + mo.days.length + " days"));
+    add(wrap, head);
+
+    const grid = el("div", {class:"cal__g"});
+    ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].forEach(w =>
+      add(grid, el("div", {class:"cal__w"}, w)));
+    /* getUTCDay() is 0 for Sunday; the grid starts on Monday. */
+    const lead = (d0.getUTCDay() + 6) % 7;
+    for (let i = 0; i < lead; i++) add(grid, el("div", {class:"cal__pad"}));
+
+    mo.days.forEach(dy => {
+      const has = map.has(dy), v = has ? map.get(dy) : null;
+      const cell = el("div", {class:"cal__d" + (has ? "" : " is-void")
+                                     + (v === 0 ? " is-zero" : "")});
+      cell.setAttribute("title", shortDate(dy) + " \u2014 "
+        + (has ? m(v) : "not uploaded"));
+      add(cell, el("span", {class:"cal__n"}, String(Number(dy.slice(8,10)))));
+      add(cell, el("span", {class:"cal__v num"},
+                  has ? (v === 0 ? "$0" : money0(v)) : "\u2014"));
+      if (has && v > 0 && mx > 0) {
+        const f = el("i", {class:"cal__f"});
+        f.style.opacity = (0.05 + 0.30 * (v / mx)).toFixed(3);
+        cell.append(f);
+      }
+      add(grid, cell);
+    });
+    add(wrap, grid);
+    add(host, wrap);
+  });
+  const key = el("p", {class:"sub"});
+  key.style.cssText = "margin-top:var(--s2);font-size:var(--t-xs)";
+  key.textContent = "Shading runs with revenue. A dashed cell was never "
+    + "uploaded; $0 is a day that was uploaded and genuinely sold nothing.";
+  add(host, key);
+  return host;
 }
 
 function firstRun(){

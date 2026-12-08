@@ -274,3 +274,62 @@ def test_receipt_result_row_is_the_strongest_line():
     # And the footnote row under it stays quiet.
     sub = re.search(r"\.recpt tr\.sub td\{([^}]*)\}", _ui.CSS)
     assert sub and "var(--ink-3)" in sub.group(1)
+
+
+def test_revenue_calendar_lays_days_out_on_the_right_weekday(tmp_path):
+    """
+    A calendar that starts the month on the wrong column is worse than a list:
+    it looks authoritative and is silently wrong. 1 Nov 2026 is a Sunday, so a
+    Monday-first grid needs six blanks before it.
+    """
+    sample = dict(SAMPLE)
+    sample["range"] = {"start": "2026-11-01", "end": "2026-11-30", "days": 30,
+                       "bounds": {"min": "2026-11-01", "max": "2026-11-30"},
+                       "attribution_days_with_data": 2}
+    sample["sales_days"] = [{"date": "2026-11-01", "sales": 100.0},
+                            {"date": "2026-11-05", "sales": 0.0},
+                            {"date": "2026-11-30", "sales": 900.0}]
+    js = (HARNESS
+          .replace("__SAMPLE__", json.dumps(sample))
+          .replace("__SCRIPT__", _script())
+          .replace('console.log("OK");', r'''
+const host = calendar("2026-11-01", "2026-11-30",
+                      new Map(SAMPLE_DATA.sales_days.map(x => [x.date, x.sales])));
+function walk(n, out){ (n.children||[]).forEach(c => { out.push(c); walk(c, out); }); return out; }
+const all = walk(host, []);
+const grid = all.find(n => (n.attrs.class||"") === "cal__g");
+if (!grid) { console.error("no calendar grid"); process.exit(1); }
+const kids = grid.children;
+const weekdays = kids.filter(k => (k.attrs.class||"") === "cal__w");
+const pads = kids.filter(k => (k.attrs.class||"") === "cal__pad");
+const days = kids.filter(k => (k.attrs.class||"").startsWith("cal__d"));
+const bad = [];
+if (weekdays.length !== 7) bad.push("weekday headers: " + weekdays.length);
+if (pads.length !== 6) bad.push("1 Nov 2026 is a Sunday, expected 6 lead pads, got " + pads.length);
+if (days.length !== 30) bad.push("day cells: " + days.length);
+const void_ = days.filter(d => (d.attrs.class||"").includes("is-void"));
+if (void_.length !== 27) bad.push("uploaded 3 of 30, expected 27 void, got " + void_.length);
+const zero = days.filter(d => (d.attrs.class||"").includes("is-zero"));
+if (zero.length !== 1) bad.push("one measured zero expected, got " + zero.length);
+if (bad.length) { console.error("CALENDAR:\n" + bad.join("\n")); process.exit(1); }
+console.log("OK");'''))
+    f = tmp_path / "cal.js"
+    f.write_text(js)
+    r = subprocess.run([NODE, str(f)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr or r.stdout
+
+
+def test_calendar_wash_never_swallows_the_text():
+    """
+    The shade ramp ran to 0.65 opacity, which hid the date number on exactly
+    the days worth reading. Cap it where the text stays legible.
+    """
+    import re
+    import ui as _ui
+    ramp = re.search(r"f\.style\.opacity = \(([\d.]+) \+ ([\d.]+) \*", _ui.CSS
+                     if "f.style.opacity" in _ui.CSS else
+                     _ui.page("t", True, role="internal"))
+    assert ramp, "opacity ramp not found"
+    base, span = float(ramp.group(1)), float(ramp.group(2))
+    assert base + span <= 0.40, f"max wash {base + span} is too dark for text on top"
+    assert "var(--ink-3)" not in re.search(r"\.cal__n\{([^}]*)\}", _ui.CSS).group(1)
