@@ -463,7 +463,7 @@ function viewMgmt(root){
   } else {
     const t = el("table", {class:"tbl"});
     const hh = el("tr");
-    ["Agency","Their link","Attributed in range","Credit this month",""]
+    ["Agency","Their link","Attributed in range","Incremental",""]
       .forEach(h => add(hh, el("th", null, h)));
     add(t, add(el("thead"), hh));
     const tb = el("tbody");
@@ -495,32 +495,73 @@ function viewMgmt(root){
       const mine = tots[a.slug] || {sales:0, clicks:0};
       add(tr, el("td", {class:"num"}, m(mine.sales)));
 
+      /* Incremental is computed from the same figures as the dashboard.
+         Nothing to type unless you want to disagree with it. */
+      const cv = ((DATA.credit_view || {})[a.slug]) || {};
+      const months = (DATA.months_with_rows || {})[a.slug] || [];
       const c4 = el("td");
-      const cin = el("input", {type:"number", step:"0.01", placeholder:"0.00",
-                               inputmode:"decimal"});
-      cin.style.width = "110px";
-      const have = (DATA.credits || {})[curM] || {};
-      if (have[a.slug] != null) cin.value = have[a.slug];
-      add(c4, cin); add(tr, c4);
+      if (!months.length) {
+        add(c4, el("span", {class:"sub"}, "no data yet"));
+      } else {
+        months.forEach(mo => {
+          const v = cv[mo] || {};
+          const line = el("div");
+          line.style.cssText = "display:flex;align-items:center;gap:6px;margin-bottom:3px";
+          const amt = v.override != null ? v.override : v.amount;
+          const lbl = el("span", {class:"num"},
+            monthLabel(mo) + "  " + (amt == null ? "\u2014" : m(amt)));
+          add(line, lbl);
+          if (v.override != null)
+            add(line, el("span", {class:"chip chip--warn"}, "override"));
+          const sw = el("button",
+            {class:"chip " + (v.released ? "chip--ok" : "chip--void"),
+             type:"button", title: v.released
+               ? "Released. Click to withhold again."
+               : "Withheld. Click to release once the month closes."},
+            v.released ? "released" : "held");
+          sw.style.cursor = "pointer";
+          sw.onclick = async () => {
+            const o = await post("/api/release",
+              {month: mo, agency: a.slug, on: v.released ? "0" : "1"}, sw);
+            if (o.error) return say(msg, o.error, "err");
+            say(msg, o.detail, "info"); load();
+          };
+          add(line, sw);
+          const ov = el("button", {class:"btn", type:"button"},
+                        v.override != null ? "edit" : "override");
+          ov.style.cssText = "padding:3px 7px;font-size:var(--t-xs)";
+          ov.onclick = async () => {
+            const cur = v.override != null ? v.override
+                      : (v.amount == null ? "" : v.amount);
+            const got = window.prompt(
+              "Incremental credited to " + a.name + " for " + monthLabel(mo)
+              + ".\nComputed: " + (v.amount == null ? "not yet calculable" : m(v.amount))
+              + "\n\nLeave blank to use the computed figure.", cur);
+            if (got === null) return;
+            const o = got.trim() === ""
+              ? await post("/api/credit", {month: mo, agency: a.slug, clear:"1"}, ov)
+              : await post("/api/credit", {month: mo, agency: a.slug, amount: got}, ov);
+            if (o.error) return say(msg, o.error, "err");
+            say(msg, o.detail, "info"); load();
+          };
+          add(line, ov);
+          add(c4, line);
+        });
+      }
+      add(tr, c4);
 
       const c5 = el("td");
-      const sv = el("button", {class:"btn"}, "Save");
-      sv.onclick = async () => {
-        const o = await post("/api/credit", {month: curM, agency: a.slug,
-                                             amount: cin.value}, sv);
-        if (o.error) return say(msg, o.error, "err");
-        say(msg, o.detail, "info"); load();
-      };
       const pb = el("button", {class:"btn btn--go"}, "Publish");
-      pb.style.marginLeft = "6px";
       if (!DATA.can_publish) { pb.disabled = true;
         pb.title = "Set AGENCY_BASE_URL and PUBLISH_SECRET to publish."; }
+      pb.title = pb.title || "Push every month of attribution. Incremental "
+                           + "only goes for months marked released.";
       pb.onclick = async () => {
-        const o = await post("/api/publish", {agency: a.slug, month: curM}, pb);
+        const o = await post("/api/publish", {agency: a.slug}, pb);
         if (o.error) return say(msg, o.error, "err");
         say(msg, o.detail, "info"); load();
       };
-      add(c5, sv, pb);
+      add(c5, pb);
       const last = (DATA.published || {})[a.slug];
       if (last) {
         const ls = el("div", null,
@@ -536,8 +577,10 @@ function viewMgmt(root){
     const w = el("div", {class:"wrap"}); add(w, t); add(ap, w);
     const hint = el("p", {class:"sub"});
     hint.style.marginTop = "var(--s3)";
-    hint.textContent = "Credit and Publish act on the month selected above. "
-      + "Publishing sends that agency only their own rows and their credit.";
+    hint.textContent = "Publish sends every month of attribution in one click, "
+      + "so what they see matches this dashboard. Incremental is computed from "
+      + "the same figures and is withheld until you mark a month released \u2014 "
+      + "click the held chip when the month closes.";
     add(ap, hint);
   }
   add(root, ap);

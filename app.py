@@ -394,76 +394,116 @@ async def reassign(admin: str = Form(...), key: str = Form(...),
 async def credit(admin: str = Form(...), month: str = Form(...),
                  agency: str = Form(...), amount: str = Form(""),
                  clear: str = Form("")):
-    """You decide each agency's share of incremental by hand, every month."""
-    require_admin(admin)
-    m = _month(month)
-    sl = agency.strip()
-    if sl not in store.load()["agencies"]:
-        raise HTTPException(400, f"Unknown agency {sl!r}.")
-    if clear.strip() in ("1", "true", "yes"):
-        store.set_credit(m, sl, None)
-        return {"ok": True, "detail": f"{sl} credit cleared for {m}."}
-    if not str(amount).strip():
-        raise HTTPException(400, "Enter an amount, or tick clear.")
-    v = _num(amount, "amount")
-    store.set_credit(m, sl, v)
-    return {"ok": True, "month": m, "agency": sl, "amount": v,
-            "detail": f"{sl} credited {v:,.2f} for {m}. Publish to show them."}
-
-
-# ---------------------------------------------------------------- publish
-
-@app.post("/api/publish")
-async def publish(admin: str = Form(...), agency: str = Form(...),
-                  month: str = Form(...)):
     """
-    Push ONE agency's slice of ONE month to the agency box.
-
-    What crosses the wire is only that agency's own ad-group rows and the
-    credit you set by hand. Revenue, baseline, commission and every other
-    agency stay here.
+    Override the computed share for one month. Normally you do not need this —
+    the credit is worked out from the same figures on the dashboard. Clearing
+    the override hands the month back to that calculation.
     """
     require_admin(admin)
     m = _month(month)
     sl = agency.strip()
     d = store.load()
-    ag = d["agencies"].get(sl)
-    if not ag:
+    if sl not in d["agencies"]:
         raise HTTPException(400, f"Unknown agency {sl!r}.")
-    if not AGENCY_BASE_URL:
-        raise HTTPException(503, "AGENCY_BASE_URL is not set, so there is nowhere "
-                                 "to publish to.")
-    if not PUBLISH_SECRET:
-        raise HTTPException(503, "PUBLISH_SECRET is not set.")
+    if clear.strip() in ("1", "true", "yes"):
+        store.set_credit(m, sl, None)
+        auto = auto_credit(store.load(), m, sl)["amount"]
+        return {"ok": True, "detail": f"Override removed. {sl} is back on the "
+                                      f"computed figure for {m} "
+                                      f"({'not yet known' if auto is None else f'{auto:,.2f}'})."}
+    if not str(amount).strip():
+        raise HTTPException(400, "Enter an amount, or tick clear.")
+    v = _num(amount, "amount")
+    store.set_credit(m, sl, v)
+    auto = auto_credit(store.load(), m, sl)["amount"]
+    note = ""
+    if auto is not None and abs(auto - v) > 0.005:
+        note = f" The computed figure was {auto:,.2f}; you have overridden it."
+    return {"ok": True, "month": m, "agency": sl, "amount": v,
+            "detail": f"{sl} set to {v:,.2f} for {m}.{note}"}
 
-    a = f"{m}-01"
-    b = f"{m}-{store.days_in_month(m):02d}"
-    rows_raw, covered = store.adgroups_in_range(d, a, b, agency=sl)
-    tags = {t["adgroup"]: t for t in d["tags"]}
-    rows = []
-    for r in rows_raw:
-        t = tags.get(r["adgroup"], {})
-        rows.append({**parse.funnel(r), "asin": t.get("asin", ""),
-                     "tag_id": t.get("tag_id", "")})
-    rows.sort(key=lambda r: (-r["sales"], -r["clicks"], r["adgroup"]))
-    tot = parse.funnel({**{k: sum(r[k] for r in rows) for k in
-                           ("clicks", "dpv", "atc", "purchases", "sales", "brb")},
-                        "adgroup": "TOTAL"})
-    payload = {
-        "agency": {"slug": sl, "name": ag["name"]},
-        "month": m,
-        "credited_incremental": d["credits"].get(m, {}).get(sl),
-        "rows": rows, "totals": tot,
-        "days_with_data": len(covered),
-        "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    }
-    # Belt and braces: nothing outside the allow-list ever leaves this process.
+
+@app.post("/api/release")
+async def release(admin: str = Form(...), month: str = Form(...),
+                  agency: str = Form(...), on: str = Form("1")):
+    """
+    Let revenue-derived figures reach this agency for this month.
+
+    Off for every month until you say so. Attribution publishes freely because
+    it is their own traffic; incremental is derived from your revenue and only
+    means anything once the month is complete.
+    """
+    require_admin(admin)
+    m = _month(month)
+    sl = agency.strip()
+    d = store.load()
+    if sl not in d["agencies"]:
+        raise HTTPException(400, f"Unknown agency {sl!r}.")
+    want = on.strip() not in ("0", "false", "no")
+    store.set_release(m, sl, want)
+    if not want:
+        return {"ok": True, "released": False,
+                "detail": f"{m} incremental withheld from {sl} again. "
+                          f"Publish to push the change."}
+    amt = effective_credit(store.load(), m, sl)
+    return {"ok": True, "released": True, "amount": amt,
+            "detail": (f"{m} incremental released to {sl}: "
+                       + ("not yet calculable — no baseline or no uplift"
+                          if amt is None else f"{amt:,.2f}")
+                       + ". Publish to push it.")}
+
+
+# ---------------------------------------------------------------- publish
+
+def _months_with_rows(d: Dict[str, Any], slug: str) -> List[str]:
+    out = set()
+    for day, rows in d["daily"].items():
+        if any((r.get("agency") or "") == slug for r in rows):
+            out.add(day[:7])
+    return sorted(out)
+
+
+def auto_credit(d: Dict[str, Any], month: str, slug: str) -> Dict[str, Any]:
+    """
+    This agency's share of the month's incremental, by its share of attributed
+    sales. Computed from the same figures on the internal dashboard — there is
+    nothing to type unless you want to disagree with it.
+
+    Returns None for the amount whenever the honest answer is "not known yet":
+    no baseline, no uplift, or nothing attributed to anyone.
+    """
+    a = f"{month}-01"
+    b = f"{month}-{store.days_in_month(month):02d}"
+    revenue, _, _, basis = store.revenue_for_range(d, a, b)
+    baseline = float(d["settings"].get("baseline_monthly") or 0)
+    days = store.days_in_range(a, b)
+    inc = parse.incremental(revenue, baseline, days, days_with_data=days)
+    totals = store.agency_totals(d, a, b)
+    mine = float(totals.get(slug, {}).get("sales", 0.0))
+    everyone = round(sum(float(v.get("sales", 0.0)) for v in totals.values()), 2)
+    share = (mine / everyone) if everyone > 0 else None
+    amount = None
+    if inc["baseline_set"] and inc["incremental"] > 0 and share is not None:
+        amount = round(inc["incremental"] * share, 2)
+    return {"amount": amount, "share": share, "attributed": mine,
+            "attributed_all": everyone, "incremental": inc["incremental"],
+            "baseline_set": inc["baseline_set"], "revenue_basis": basis}
+
+
+def effective_credit(d: Dict[str, Any], month: str, slug: str) -> Optional[float]:
+    """Manual override if you set one, otherwise the computed share."""
+    manual = d["credits"].get(month, {}).get(slug)
+    if manual is not None:
+        return float(manual)
+    return auto_credit(d, month, slug)["amount"]
+
+
+def _push(ag: Dict[str, Any], payload: Dict[str, Any]) -> tuple:
     ALLOWED = {"agency", "month", "credited_incremental", "rows", "totals",
                "days_with_data", "published_at"}
     leaked = set(payload) - ALLOWED
     if leaked:
         raise HTTPException(500, f"Refusing to publish unexpected fields: {leaked}")
-
     import json as _json
     import urllib.error
     import urllib.request
@@ -476,19 +516,81 @@ async def publish(admin: str = Form(...), agency: str = Form(...),
         method="POST")
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            body = resp.read(4096).decode("utf-8", "replace")
-            ok = 200 <= resp.status < 300
+            return 200 <= resp.status < 300, resp.read(4096).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
-        ok, body = False, f"{e.code}: {e.read(500).decode('utf-8', 'replace')}"
+        return False, f"{e.code}: {e.read(500).decode('utf-8', 'replace')}"
     except Exception as e:                      # noqa: BLE001 - surface anything
-        ok, body = False, str(e)
-    store.record_publish(sl, [m], ok, body[:300])
-    if not ok:
-        raise HTTPException(502, f"The agency box refused the publish: {body[:300]}")
-    return {"ok": True, "agency": sl, "month": m, "rows": len(rows),
-            "detail": f"{ag['name']} can now see {m}: {len(rows)} link(s), "
-                      f"{tot['sales']:,.2f} attributed, credit "
-                      f"{payload['credited_incremental']}."}
+        return False, str(e)
+
+
+@app.post("/api/publish")
+async def publish(admin: str = Form(...), agency: str = Form(...),
+                  month: str = Form("")):
+    """
+    One click, no inputs. Pushes every month this agency has data for, so the
+    attribution they see matches the internal dashboard exactly.
+
+    Incremental is a different matter. It is derived from your revenue and is
+    meaningless until the month is complete, so it is withheld unless that
+    month has been explicitly released. Attribution is their own traffic and
+    goes out freely; revenue-derived figures wait for you.
+    """
+    require_admin(admin)
+    sl = agency.strip()
+    d = store.load()
+    ag = d["agencies"].get(sl)
+    if not ag:
+        raise HTTPException(400, f"Unknown agency {sl!r}.")
+    if not (AGENCY_BASE_URL and PUBLISH_SECRET):
+        raise HTTPException(503, "AGENCY_BASE_URL and PUBLISH_SECRET must both "
+                                 "be set.")
+    months = [_month(month)] if month.strip() else _months_with_rows(d, sl)
+    if not months:
+        raise HTTPException(400, f"Nothing to publish: no attribution rows are "
+                                 f"stamped {sl!r} yet.")
+
+    tags = {t["adgroup"]: t for t in d["tags"]}
+    done, held, failed = [], [], []
+    for m in months:
+        a = f"{m}-01"
+        b = f"{m}-{store.days_in_month(m):02d}"
+        rows_raw, covered = store.adgroups_in_range(d, a, b, agency=sl)
+        rows = []
+        for r in rows_raw:
+            t = tags.get(r["adgroup"], {})
+            rows.append({**parse.funnel(r), "asin": t.get("asin", ""),
+                         "tag_id": t.get("tag_id", "")})
+        rows.sort(key=lambda r: (-r["sales"], -r["clicks"], r["adgroup"]))
+        tot = parse.funnel({**{k: sum(r[k] for r in rows) for k in
+                               ("clicks", "dpv", "atc", "purchases", "sales",
+                                "brb")}, "adgroup": "TOTAL"})
+        released = store.is_released(d, m, sl)
+        credited = effective_credit(d, m, sl) if released else None
+        if not released:
+            held.append(m)
+        ok, body = _push(ag, {
+            "agency": {"slug": sl, "name": ag["name"]},
+            "month": m,
+            "credited_incremental": credited,
+            "rows": rows, "totals": tot,
+            "days_with_data": len(covered),
+            "published_at": datetime.now(timezone.utc).isoformat(
+                timespec="seconds"),
+        })
+        (done if ok else failed).append(m if ok else f"{m} ({body[:120]})")
+
+    store.record_publish(sl, done, not failed,
+                         "; ".join(failed) if failed else "ok")
+    if failed and not done:
+        raise HTTPException(502, "The agency box refused: " + "; ".join(failed))
+    bits = [f"{ag['name']} is up to date for {', '.join(done)}"] if done else []
+    if held:
+        bits.append(f"incremental still withheld for {', '.join(held)} — "
+                    f"release it when the month closes")
+    if failed:
+        bits.append("FAILED: " + "; ".join(failed))
+    return {"ok": not failed, "agency": sl, "published": done, "held": held,
+            "failed": failed, "detail": ". ".join(bits) + "."}
 
 
 @app.post("/api/reset")
@@ -780,6 +882,18 @@ async def data(token: str = Query(...), start: str = Query(""), end: str = Query
                      for k, v in sorted(d["agencies"].items())],
         "agency_totals": store.agency_totals(d, a, b),
         "credits": d["credits"],
+        "released": d.get("released", {}),
+        # Per agency, per month: what the hub would credit, whether you have
+        # overridden it, and whether it is allowed out yet.
+        "credit_view": {
+            sl: {m: {**auto_credit(d, m, sl),
+                     "override": d["credits"].get(m, {}).get(sl),
+                     "released": store.is_released(d, m, sl),
+                     "effective": effective_credit(d, m, sl)}
+                 for m in _months_with_rows(d, sl)}
+            for sl in d["agencies"]
+        } if is_admin(token) else {},
+        "months_with_rows": {sl: _months_with_rows(d, sl) for sl in d["agencies"]},
         "published": d["published"],
         "agency_base_url": AGENCY_BASE_URL if is_admin(token) else "",
         "can_publish": bool(AGENCY_BASE_URL and PUBLISH_SECRET),

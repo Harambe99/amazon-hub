@@ -217,7 +217,18 @@ def test_publish_payload_carries_nothing_but_the_allow_list(tmp_path, monkeypatc
     assert "betaLink" not in blob       # and so does the other agency
     assert "someone-else" not in blob
     assert [x["adgroup"] for x in body["rows"]] == ["scaleX1"]
-    assert body["credited_incremental"] == 1500.0
+    # Incremental is derived from revenue and is withheld until the month is
+    # explicitly released, even with an override already set.
+    assert body["credited_incremental"] is None
+
+    c.post("/api/release", data={"admin": adm, "month": "2026-11",
+                                 "agency": slug, "on": "1"})
+    c.post("/api/publish", data={"admin": adm, "agency": slug,
+                                 "month": "2026-11"})
+    assert sent["body"]["credited_incremental"] == 1500.0
+    # Releasing must not start leaking revenue or the baseline either.
+    blob2 = json.dumps(sent["body"])
+    assert "21235" not in blob2 and "4300" not in blob2
 
 
 def test_agency_token_is_not_accepted_by_the_internal_box(tmp_path):
@@ -513,3 +524,85 @@ def test_sales_export_uploads_with_no_agency_and_no_day(tmp_path):
                  files={"file": ("ag.csv", ag, "text/csv")})
     assert bad.status_code == 400
     assert "agency" in bad.json()["detail"].lower()
+
+
+def test_credit_is_computed_from_the_dashboard_not_typed(tmp_path):
+    """
+    Two agencies, one pool of incremental. Each should be credited its share of
+    attributed sales without anyone typing a number.
+    """
+    from fastapi.testclient import TestClient
+    store, app = boot("internal", tmp_path / "int.json",
+                      DEFAULT_BASELINE_MONTHLY="1000")
+    adm = os.environ["ADMIN_TOKEN"]
+    c = TestClient(app.app)
+    c.post("/api/agency", data={"admin": adm, "name": "ScaleX"})
+    c.post("/api/agency", data={"admin": adm, "name": "Agency B"})
+    store.put_daily("2026-11-15", [
+        {"adgroup": "sx", "key": "sx", "clicks": 10, "sales": 3000.0,
+         "agency": "scalex"},
+        {"adgroup": "bb", "key": "bb", "clicks": 10, "sales": 1000.0,
+         "agency": "agency-b"}])
+    store.set_month_revenue("2026-11", 5000.0)      # less 1000 baseline = 4000
+
+    d = store.load()
+    sx = app.auto_credit(d, "2026-11", "scalex")
+    bb = app.auto_credit(d, "2026-11", "agency-b")
+    assert sx["incremental"] == pytest.approx(4000.0)
+    assert sx["share"] == pytest.approx(0.75)
+    assert sx["amount"] == pytest.approx(3000.0)
+    assert bb["amount"] == pytest.approx(1000.0)
+    # The shares account for all of incremental, with nothing invented.
+    assert sx["amount"] + bb["amount"] == pytest.approx(sx["incremental"])
+
+
+def test_computed_credit_is_none_when_it_cannot_honestly_be_known(tmp_path):
+    """No baseline, or no uplift, must produce null rather than a number."""
+    store, app = boot("internal", tmp_path / "int.json",
+                      DEFAULT_BASELINE_MONTHLY="0")
+    store.put_agency("ScaleX", "t" * 30, "scalex")
+    store.put_daily("2026-11-15", [{"adgroup": "sx", "key": "sx", "clicks": 1,
+                                    "sales": 500.0, "agency": "scalex"}])
+    # No baseline set at all.
+    assert app.auto_credit(store.load(), "2026-11", "scalex")["amount"] is None
+    # Baseline set, but revenue below it -> no uplift to share out.
+    store.set_setting("baseline_monthly", 9000.0)
+    store.set_month_revenue("2026-11", 1000.0)
+    assert app.auto_credit(store.load(), "2026-11", "scalex")["amount"] is None
+
+
+def test_publish_with_no_month_pushes_every_month_that_has_rows(tmp_path, monkeypatch):
+    """One click should sync everything, so attribution matches 1:1."""
+    from fastapi.testclient import TestClient
+    store, app = boot("internal", tmp_path / "int.json",
+                      AGENCY_BASE_URL="http://agency.invalid",
+                      PUBLISH_SECRET="pub-" + "0" * 24)
+    adm = os.environ["ADMIN_TOKEN"]
+    c = TestClient(app.app)
+    c.post("/api/agency", data={"admin": adm, "name": "ScaleX"})
+    for day in ("2026-11-15", "2026-12-01", "2026-12-07"):
+        store.put_daily(day, [{"adgroup": "sx", "key": "sx", "clicks": 1,
+                               "sales": 10.0, "agency": "scalex"}])
+    seen = []
+
+    class R:
+        status = 200
+
+        def read(self, n=0):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda req, timeout=0: (
+                            seen.append(json.loads(req.data.decode())["month"]), R())[1])
+    r = c.post("/api/publish", data={"admin": adm, "agency": "scalex"})
+    assert r.status_code == 200, r.text
+    assert seen == ["2026-11", "2026-12"]
+    assert r.json()["published"] == ["2026-11", "2026-12"]
+    assert r.json()["held"] == ["2026-11", "2026-12"]

@@ -62,7 +62,8 @@ EMPTY: Dict[str, Any] = {
     "sales": {},       # ISO date -> total revenue
     "months": {},      # "YYYY-MM" -> {revenue, source, note, updated}
     "agencies": {},    # slug -> {name, token, active, created}
-    "credits": {},     # "YYYY-MM" -> {slug: amount}   set by hand each month
+    "credits": {},     # "YYYY-MM" -> {slug: amount}   MANUAL OVERRIDE only
+    "released": {},    # "YYYY-MM" -> {slug: true}     may incremental go out yet
     "published": {},   # slug -> {when, months:[...], ok, detail}
     "settings": {},    # filled from env on first load
     "uploads": [],     # what was ingested, when
@@ -400,6 +401,33 @@ def set_credit(month: str, slug: str, amount: Optional[float]) -> None:
             d["credits"].pop(month, None)
         save(d)
         audit("credit", f"{month}/{slug}", before, amount)
+
+
+def set_release(month: str, slug: str, on: bool) -> None:
+    """
+    Whether this agency may see revenue-derived figures for this month yet.
+
+    Off by default and off for every new month. Attribution publishes freely —
+    it is their own traffic — but incremental is derived from your revenue and
+    only becomes meaningful once the month is complete, so it is held back
+    until you say otherwise.
+    """
+    with _LOCK:
+        d = load()
+        bucket = d["released"].setdefault(month, {})
+        before = bucket.get(slug, False)
+        if on:
+            bucket[slug] = True
+        else:
+            bucket.pop(slug, None)
+        if not bucket:
+            d["released"].pop(month, None)
+        save(d)
+        audit("release", f"{month}/{slug}", before, on)
+
+
+def is_released(d: Dict[str, Any], month: str, slug: str) -> bool:
+    return bool(d.get("released", {}).get(month, {}).get(slug))
 
 
 def tag_rows(rows: List[Dict[str, Any]], slug: str) -> List[Dict[str, Any]]:
