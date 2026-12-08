@@ -212,3 +212,65 @@ console.log("OK");'''))
     f.write_text(js)
     r = subprocess.run([NODE, str(f)], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr or r.stdout
+
+
+def test_one_stylesheet_serves_every_page():
+    """
+    The three pages each carried their own copy of the tokens and had begun to
+    drift. They now share one, so a change lands everywhere at once.
+    """
+    import ui as _ui
+    pages = {"internal": _ui.page("t", True, role="internal"),
+             "agency": _ui.page("t", False, role="agency"),
+             "upload": _ui.upload_page("t")}
+    for name, html in pages.items():
+        assert "__CSS__" not in html, f"{name} shipped the placeholder"
+        assert "--accent:#0B5D55" in html, f"{name} missing the shared tokens"
+        assert html.count("<style>") == 1, f"{name} has more than one style block"
+    # Page-specific rules must survive alongside the shared sheet.
+    assert ".kpi{" in pages["agency"]
+    assert ".card{" in pages["upload"]
+    assert "#kinds" in pages["upload"]
+
+
+def test_no_class_used_in_markup_is_left_unstyled():
+    """
+    A redesign that silently drops a selector leaves an element unstyled and
+    nothing fails. Compare what the pages reference against what CSS defines.
+    """
+    import re
+    import ui as _ui
+    styled = set(re.findall(r"\.([A-Za-z][\w-]*)", _ui.CSS))
+    for role, html in (("internal", _ui.page("t", True, role="internal")),
+                       ("agency", _ui.page("t", False, role="agency"))):
+        body = html.split("</style>", 1)[1]
+        used = set()
+        for blob in re.findall(r'class[=:]\s*"?\'?([A-Za-z][\w\s\-]*)', body):
+            used.update(blob.split())
+        # Artefacts of scraping source rather than a rendered DOM: a class built
+        # by concatenation ("alert alert--" + kind) leaves a dangling stem, and
+        # the attribute-name capture picks up neighbouring keys.
+        used = {c for c in used
+                if not c.endswith("--") and c not in {"cls", "id", "role", "type"}}
+        page_css = set(re.findall(r"\.([A-Za-z][\w-]*)",
+                                  html.split("</style>")[0]))
+        missing = sorted(c for c in used if c not in styled and c not in page_css)
+        assert not missing, f"{role}: classes with no CSS: {missing}"
+
+
+def test_receipt_result_row_is_the_strongest_line():
+    """
+    A redesign greyed out the Incremental row because .res was read as a
+    muted 'residual' rather than the RESULT. It is the one figure the panel
+    exists to show, so it must be bolder than the lines above it.
+    """
+    import re
+    import ui as _ui
+    rule = re.search(r"\.recpt tr\.res td\{([^}]*)\}", _ui.CSS)
+    assert rule, ".recpt tr.res has no rule"
+    body = rule.group(1)
+    assert "font-weight:700" in body
+    assert "var(--ink-3)" not in body and "var(--ink-4)" not in body
+    # And the footnote row under it stays quiet.
+    sub = re.search(r"\.recpt tr\.sub td\{([^}]*)\}", _ui.CSS)
+    assert sub and "var(--ink-3)" in sub.group(1)
