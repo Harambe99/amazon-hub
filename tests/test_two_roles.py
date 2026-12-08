@@ -257,3 +257,82 @@ def test_receive_requires_the_publish_secret(tmp_path):
     assert c.post("/api/receive", json=body).status_code == 401
     assert c.post("/api/receive", headers={"X-Publish-Secret": "wrong"},
                   json=body).status_code == 401
+
+
+def test_reset_refuses_without_the_literal_confirm_word(tmp_path):
+    """An irreversible wipe must not be one stray request away."""
+    from fastapi.testclient import TestClient
+    store, app = boot("internal", tmp_path / "int.json")
+    adm = os.environ["ADMIN_TOKEN"]
+    c = TestClient(app.app)
+    store.set_month_revenue("2026-11", 21235.19)
+    for bad in ("", "yes", "wipe", "WIP", "WIPEE", "true", "1"):
+        r = c.post("/api/reset", data={"admin": adm, "confirm": bad})
+        assert r.status_code == 400, bad
+    assert store.load()["months"]          # still there
+    # Surrounding whitespace is tolerated: a copy-pasted space is not a reason
+    # to refuse a wipe the operator clearly meant.
+    assert c.post("/api/reset",
+                  data={"admin": adm, "confirm": "  WIPE  "}).status_code == 200
+
+
+def test_reset_clears_data_but_keeps_agencies_and_their_tokens(tmp_path):
+    """
+    Deleting an agency mints a new token next time, silently breaking the link
+    already in their hands. A data wipe must not do that by accident.
+    """
+    from fastapi.testclient import TestClient
+    store, app = boot("internal", tmp_path / "int.json")
+    adm = os.environ["ADMIN_TOKEN"]
+    c = TestClient(app.app)
+    tok = c.post("/api/agency", data={"admin": adm, "name": "ScaleX"}).json()["token"]
+    store.upsert_tags([{"adgroup": "g1", "tag_id": "T", "asin": "B0X",
+                        "dest_url": "", "channel": "", "publisher": ""}])
+    store.put_daily("2026-11-30", [{"adgroup": "g1", "key": "g1", "clicks": 1,
+                                    "sales": 1.0, "agency": "scalex"}])
+    store.set_month_revenue("2026-11", 21235.19)
+    store.set_credit("2026-11", "scalex", 500.0)
+
+    r = c.post("/api/reset", data={"admin": adm, "confirm": "WIPE"})
+    assert r.status_code == 200, r.text
+    d = store.load()
+    assert d["tags"] == [] and d["daily"] == {} and d["months"] == {}
+    assert d["credits"] == {} and d["uploads"] == []
+    assert list(d["agencies"]) == ["scalex"]
+    assert d["agencies"]["scalex"]["token"] == tok      # link still works
+    assert d["settings"]["baseline_monthly"] is not None
+
+
+def test_reset_can_be_told_to_drop_agencies_too(tmp_path):
+    from fastapi.testclient import TestClient
+    store, app = boot("internal", tmp_path / "int.json")
+    adm = os.environ["ADMIN_TOKEN"]
+    c = TestClient(app.app)
+    c.post("/api/agency", data={"admin": adm, "name": "ScaleX"})
+    c.post("/api/reset", data={"admin": adm, "confirm": "WIPE",
+                               "keep_agencies": "0"})
+    assert store.load()["agencies"] == {}
+
+
+def test_agency_box_revoke_needs_the_publish_secret(tmp_path):
+    from fastapi.testclient import TestClient
+    store, app = boot("agency", tmp_path / "ag.json",
+                      PUBLISH_SECRET="pub-" + "0" * 24)
+    c = TestClient(app.app)
+    h = {"X-Publish-Secret": os.environ["PUBLISH_SECRET"]}
+    c.post("/api/receive", headers=h, json={
+        "agency": {"slug": "scalex", "name": "ScaleX"}, "month": "2026-11",
+        "rows": [], "totals": {}})
+    assert c.post("/api/revoke", json={"month": "2026-11"}).status_code == 401
+    assert store.load()["periods"]                     # untouched
+    r = c.post("/api/revoke", headers=h, json={"month": "2026-11"})
+    assert r.status_code == 200 and r.json()["dropped"] == 1
+    assert store.load()["periods"] == {}
+
+
+def test_reset_is_absent_on_an_agency_box(tmp_path):
+    from fastapi.testclient import TestClient
+    _, app = boot("agency", tmp_path / "ag.json")
+    c = TestClient(app.app)
+    assert c.post("/api/reset", data={"admin": os.environ["ADMIN_TOKEN"],
+                                      "confirm": "WIPE"}).status_code == 404

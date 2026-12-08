@@ -468,6 +468,86 @@ async def publish(admin: str = Form(...), agency: str = Form(...),
                       f"{payload['credited_incremental']}."}
 
 
+@app.post("/api/reset")
+async def reset(admin: str = Form(...), confirm: str = Form(""),
+                keep_agencies: str = Form("1"), keep_settings: str = Form("1")):
+    """
+    Clear uploaded data. Irreversible, so it will not run without the literal
+    word WIPE — a mistyped token or a stray click cannot empty the store.
+
+    Agencies and their tokens are kept by default: deleting an agency mints a
+    new token, which silently breaks the link already handed to them.
+    """
+    require_admin(admin)
+    if confirm.strip() != "WIPE":
+        raise HTTPException(400, "Refusing to wipe. Send confirm=WIPE to proceed. "
+                                 "This cannot be undone and there is no backup.")
+    keep_ag = keep_agencies.strip() not in ("0", "false", "no")
+    keep_set = keep_settings.strip() not in ("0", "false", "no")
+    before = store.summary()
+    cleared = store.reset(keep_agencies=keep_ag, keep_settings=keep_set)
+    store.audit("reset", f"keep_agencies={keep_ag} keep_settings={keep_set}",
+                before=before, after=store.summary())
+    return {"ok": True, "cleared": cleared, "kept_agencies": keep_ag,
+            "kept_settings": keep_set,
+            "detail": "Wiped: " + ", ".join(f"{v} {k}" for k, v in cleared.items()
+                                            if v) or "Nothing to wipe."}
+
+
+@app.post("/api/unpublish")
+async def unpublish(admin: str = Form(...), agency: str = Form(...),
+                    month: str = Form("")):
+    """Pull a report back off the agency box. Blank month clears every month."""
+    require_admin(admin)
+    sl = agency.strip()
+    d = store.load()
+    ag = d["agencies"].get(sl)
+    if not ag:
+        raise HTTPException(400, f"Unknown agency {sl!r}.")
+    if not (AGENCY_BASE_URL and PUBLISH_SECRET):
+        raise HTTPException(503, "AGENCY_BASE_URL and PUBLISH_SECRET must both "
+                                 "be set.")
+    m = _month(month) if month.strip() else ""
+    import json as _json
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(
+        f"{AGENCY_BASE_URL}/api/revoke",
+        data=_json.dumps({"slug": sl, "month": m}).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 "X-Publish-Secret": PUBLISH_SECRET},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = resp.read(4096).decode("utf-8", "replace")
+            ok = 200 <= resp.status < 300
+    except urllib.error.HTTPError as e:
+        ok, body = False, f"{e.code}: {e.read(500).decode('utf-8', 'replace')}"
+    except Exception as e:                      # noqa: BLE001
+        ok, body = False, str(e)
+    if not ok:
+        raise HTTPException(502, f"The agency box refused: {body[:300]}")
+    store.record_publish(sl, [], True, f"revoked {m or 'all months'}")
+    return {"ok": True, "agency": sl, "month": m or "all",
+            "detail": f"{ag['name']} can no longer see {m or 'any month'}."}
+
+
+@app.post("/api/revoke")
+async def revoke(request: Request):
+    """Agency box only. Drops published periods on the publisher's instruction."""
+    if not IS_AGENCY:
+        raise HTTPException(404, "Not found")
+    require_publisher(request.headers.get("X-Publish-Secret"))
+    try:
+        body = await request.json()
+    except Exception:                           # noqa: BLE001
+        body = {}
+    month = str((body or {}).get("month") or "").strip()
+    n = store.drop_periods(month or None)
+    store.audit("revoke", month or "all", after={"dropped": n})
+    return {"ok": True, "dropped": n}
+
+
 @app.post("/api/receive")
 async def receive(request: Request):
     """Agency box only. Accepts one published slice from the internal hub."""

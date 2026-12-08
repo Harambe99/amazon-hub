@@ -453,6 +453,68 @@ def set_agency_identity(slug: str, name: str) -> None:
         save(d)
 
 
+# ---------------------------------------------------------------- wipe
+
+def summary() -> Dict[str, int]:
+    """Counts of what is held, for the audit trail either side of a wipe."""
+    d = load()
+    if IS_AGENCY:
+        return {"periods": len(d.get("periods", {}))}
+    return {"tags": len(d["tags"]), "attribution_days": len(d["daily"]),
+            "snapshots": len(d["snapshots"]), "revenue_days": len(d["sales"]),
+            "revenue_months": len(d["months"]), "agencies": len(d["agencies"]),
+            "credit_months": len(d["credits"])}
+
+
+def reset(keep_agencies: bool = True, keep_settings: bool = True) -> Dict[str, int]:
+    """
+    Clear uploaded data. Returns what was removed.
+
+    Agencies survive by default. Deleting one mints a new token next time it is
+    added, which silently breaks the link already in the agency's hands.
+    """
+    with _LOCK:
+        d = load()
+        cleared = {
+            "tag mappings": len(d["tags"]),
+            "attribution days": len(d["daily"]),
+            "snapshots": len(d["snapshots"]),
+            "revenue days": len(d["sales"]),
+            "revenue months": len(d["months"]),
+            "credit months": len(d["credits"]),
+        }
+        d["tags"] = []
+        d["daily"] = {}
+        d["snapshots"] = {}
+        d["sales"] = {}
+        d["months"] = {}
+        d["credits"] = {}
+        d["uploads"] = []
+        d["published"] = {}
+        if not keep_agencies:
+            cleared["agencies"] = len(d["agencies"])
+            d["agencies"] = {}
+        if not keep_settings:
+            cleared["settings"] = len(d["settings"])
+            d["settings"] = {}
+        save(d)
+        return {k: v for k, v in cleared.items() if v}
+
+
+def drop_periods(month: Optional[str] = None) -> int:
+    """Agency box: remove one published month, or all of them."""
+    with _LOCK:
+        d = load()
+        periods = d.get("periods", {})
+        if month:
+            n = 1 if periods.pop(month, None) is not None else 0
+        else:
+            n = len(periods)
+            d["periods"] = {}
+        save(d)
+        return n
+
+
 # ---------------------------------------------------------------- reads
 
 def _d(s: str) -> Optional[date]:
