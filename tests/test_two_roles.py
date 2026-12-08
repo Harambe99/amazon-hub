@@ -526,34 +526,68 @@ def test_sales_export_uploads_with_no_agency_and_no_day(tmp_path):
     assert "agency" in bad.json()["detail"].lower()
 
 
-def test_credit_is_computed_from_the_dashboard_not_typed(tmp_path):
+def test_credit_is_computed_over_only_the_released_days(tmp_path):
     """
-    Two agencies, one pool of incremental. Each should be credited its share of
-    attributed sales without anyone typing a number.
+    Two agencies, one pool of incremental. Each is credited its share of the
+    days released to it — not of the whole month — so an agency that started
+    mid-month is not measured against weeks it had nothing to do with.
     """
-    from fastapi.testclient import TestClient
     store, app = boot("internal", tmp_path / "int.json",
-                      DEFAULT_BASELINE_MONTHLY="1000")
-    adm = os.environ["ADMIN_TOKEN"]
-    c = TestClient(app.app)
-    c.post("/api/agency", data={"admin": adm, "name": "ScaleX"})
-    c.post("/api/agency", data={"admin": adm, "name": "Agency B"})
-    store.put_daily("2026-11-15", [
-        {"adgroup": "sx", "key": "sx", "clicks": 10, "sales": 3000.0,
-         "agency": "scalex"},
-        {"adgroup": "bb", "key": "bb", "clicks": 10, "sales": 1000.0,
-         "agency": "agency-b"}])
-    store.set_month_revenue("2026-11", 5000.0)      # less 1000 baseline = 4000
+                      DEFAULT_BASELINE_MONTHLY="3000")
+    store.put_agency("ScaleX", "t" * 30, "scalex")
+    store.put_agency("Agency B", "u" * 30, "agency-b")
+    # Ten days of revenue, $400 each.
+    for i in range(1, 11):
+        store.put_sales([{"date": f"2026-11-{i:02d}", "sales": 400.0}])
+    # Both drove sales on those days, ScaleX 3:1.
+    for i in range(1, 11):
+        store.put_daily(f"2026-11-{i:02d}", [
+            {"adgroup": "sx", "key": "sx", "sales": 300.0, "agency": "scalex"},
+            {"adgroup": "bb", "key": "bb", "sales": 100.0, "agency": "agency-b"}])
+
+    days = [f"2026-11-{i:02d}" for i in range(1, 11)]
+    store.set_released_days("scalex", days, True)
+    store.set_released_days("agency-b", days, True)
 
     d = store.load()
     sx = app.auto_credit(d, "2026-11", "scalex")
     bb = app.auto_credit(d, "2026-11", "agency-b")
-    assert sx["incremental"] == pytest.approx(4000.0)
+    assert sx["revenue"] == pytest.approx(4000.0)
+    # Baseline is pro-rated to the ten released days, not charged in full.
+    assert sx["incremental"] == pytest.approx(4000.0 - 3000.0 * 10 / 30)
     assert sx["share"] == pytest.approx(0.75)
-    assert sx["amount"] == pytest.approx(3000.0)
-    assert bb["amount"] == pytest.approx(1000.0)
-    # The shares account for all of incremental, with nothing invented.
     assert sx["amount"] + bb["amount"] == pytest.approx(sx["incremental"])
+
+
+def test_releasing_fewer_days_credits_less(tmp_path):
+    """The whole point of day-level release: it must actually change the sum."""
+    store, app = boot("internal", tmp_path / "int.json",
+                      DEFAULT_BASELINE_MONTHLY="0")
+    store.put_agency("ScaleX", "t" * 30, "scalex")
+    for i in range(1, 11):
+        store.put_sales([{"date": f"2026-11-{i:02d}", "sales": 400.0}])
+        store.put_daily(f"2026-11-{i:02d}", [
+            {"adgroup": "sx", "key": "sx", "sales": 400.0, "agency": "scalex"}])
+    store.set_setting("baseline_monthly", 300.0)
+
+    store.set_released_days("scalex", [f"2026-11-{i:02d}" for i in range(1, 11)], True)
+    full = app.auto_credit(store.load(), "2026-11", "scalex")["amount"]
+    store.set_released_days("scalex", [f"2026-11-{i:02d}" for i in range(6, 11)], False)
+    half = app.auto_credit(store.load(), "2026-11", "scalex")["amount"]
+    assert half < full
+    assert half == pytest.approx(5 * 400.0 - 300.0 * 5 / 30)
+
+
+def test_nothing_is_credited_until_a_day_is_released(tmp_path):
+    store, app = boot("internal", tmp_path / "int.json",
+                      DEFAULT_BASELINE_MONTHLY="100")
+    store.put_agency("ScaleX", "t" * 30, "scalex")
+    store.put_sales([{"date": "2026-11-01", "sales": 5000.0}])
+    store.put_daily("2026-11-01", [{"adgroup": "sx", "key": "sx",
+                                    "sales": 5000.0, "agency": "scalex"}])
+    assert app.auto_credit(store.load(), "2026-11", "scalex")["amount"] is None
+    store.set_released_days("scalex", ["2026-11-01"], True)
+    assert app.auto_credit(store.load(), "2026-11", "scalex")["amount"] is not None
 
 
 def test_computed_credit_is_none_when_it_cannot_honestly_be_known(tmp_path):
@@ -606,3 +640,94 @@ def test_publish_with_no_month_pushes_every_month_that_has_rows(tmp_path, monkey
     assert seen == ["2026-11", "2026-12"]
     assert r.json()["published"] == ["2026-11", "2026-12"]
     assert r.json()["held"] == ["2026-11", "2026-12"]
+
+
+def test_attribution_autopublishes_on_upload_but_revenue_does_not(tmp_path, monkeypatch):
+    """
+    Attribution is the agency's own traffic and should reach them without a
+    button. Revenue is yours and must not leave until a day is released.
+    """
+    from fastapi.testclient import TestClient
+    store, app = boot("internal", tmp_path / "int.json",
+                      AGENCY_BASE_URL="http://agency.invalid",
+                      PUBLISH_SECRET="pub-" + "0" * 24,
+                      DEFAULT_BASELINE_MONTHLY="100")
+    adm = os.environ["ADMIN_TOKEN"]
+    c = TestClient(app.app)
+    c.post("/api/agency", data={"admin": adm, "name": "ScaleX"})
+    store.put_sales([{"date": "2026-11-15", "sales": 9000.0}])
+
+    sent = []
+
+    class R:
+        status = 200
+
+        def read(self, n=0):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda req, timeout=0: (
+                            sent.append(json.loads(req.data.decode())), R())[1])
+
+    csv = ('"Ad group","Channel","Publisher","Click-throughs","Total DPV",'
+           '"Total ATC","Total purchases","Total product sales",'
+           '"Brand Referral Bonus"\n'
+           'scaleX1,Social,FB,10,4,2,1,"$9,000.00","$0.00"\n')
+
+    # Off by default: an upload pushes nothing.
+    c.post("/api/upload", data={"admin": adm, "day": "2026-11-15",
+                                "agency": "scalex"},
+           files={"file": ("a.csv", csv, "text/csv")})
+    assert sent == []
+
+    c.post("/api/autopublish", data={"admin": adm, "agency": "scalex", "on": "1"})
+    r = c.post("/api/upload", data={"admin": adm, "day": "2026-11-15",
+                                    "agency": "scalex"},
+               files={"file": ("a.csv", csv, "text/csv")})
+    assert r.status_code == 200
+    assert len(sent) == 1, "attribution should have gone automatically"
+    assert sent[0]["totals"]["sales"] == 9000.0
+    # ...but revenue has not been released, so no credit went with it.
+    assert sent[0]["credited_incremental"] is None
+
+    c.post("/api/release", data={"admin": adm, "agency": "scalex",
+                                 "days": "2026-11-15", "on": "1"})
+    c.post("/api/upload", data={"admin": adm, "day": "2026-11-15",
+                                "agency": "scalex"},
+           files={"file": ("a.csv", csv, "text/csv")})
+    assert sent[-1]["credited_incremental"] is not None
+
+
+def test_a_failed_autopublish_never_fails_the_upload(tmp_path, monkeypatch):
+    """The data is stored either way; losing the push must not lose the day."""
+    from fastapi.testclient import TestClient
+    store, app = boot("internal", tmp_path / "int.json",
+                      AGENCY_BASE_URL="http://agency.invalid",
+                      PUBLISH_SECRET="pub-" + "0" * 24)
+    adm = os.environ["ADMIN_TOKEN"]
+    c = TestClient(app.app)
+    c.post("/api/agency", data={"admin": adm, "name": "ScaleX"})
+    c.post("/api/autopublish", data={"admin": adm, "agency": "scalex", "on": "1"})
+
+    def boom(req, timeout=0):
+        raise OSError("the agency box is down")
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    csv = ('"Ad group","Channel","Publisher","Click-throughs","Total DPV",'
+           '"Total ATC","Total purchases","Total product sales",'
+           '"Brand Referral Bonus"\n'
+           'scaleX1,Social,FB,10,4,2,1,"$10.00","$0.00"\n')
+    r = c.post("/api/upload", data={"admin": adm, "day": "2026-11-15",
+                                    "agency": "scalex"},
+               files={"file": ("a.csv", csv, "text/csv")})
+    assert r.status_code == 200, "upload must survive a failed push"
+    assert store.load()["daily"]["2026-11-15"], "the day must still be stored"
+    assert "FAILED" in (r.json().get("autopublish") or ""), "and must say so"

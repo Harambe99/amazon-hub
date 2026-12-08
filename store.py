@@ -63,7 +63,8 @@ EMPTY: Dict[str, Any] = {
     "months": {},      # "YYYY-MM" -> {revenue, source, note, updated}
     "agencies": {},    # slug -> {name, token, active, created}
     "credits": {},     # "YYYY-MM" -> {slug: amount}   MANUAL OVERRIDE only
-    "released": {},    # "YYYY-MM" -> {slug: true}     may incremental go out yet
+    "released": {},    # slug -> [ISO day, ...]  which revenue days may go out
+    "autopub": {},     # slug -> true            push attribution on upload
     "published": {},   # slug -> {when, months:[...], ok, detail}
     "settings": {},    # filled from env on first load
     "uploads": [],     # what was ingested, when
@@ -403,31 +404,78 @@ def set_credit(month: str, slug: str, amount: Optional[float]) -> None:
         audit("credit", f"{month}/{slug}", before, amount)
 
 
-def set_release(month: str, slug: str, on: bool) -> None:
+def set_released_days(slug: str, days: List[str], on: bool) -> int:
     """
-    Whether this agency may see revenue-derived figures for this month yet.
+    Choose exactly which revenue days may reach this agency.
 
-    Off by default and off for every new month. Attribution publishes freely —
-    it is their own traffic — but incremental is derived from your revenue and
-    only becomes meaningful once the month is complete, so it is held back
-    until you say otherwise.
+    Day-level, not month-level, because incremental is shared. When a second
+    agency starts mid-month you need to hand each of them the days their own
+    work could plausibly have moved, not the whole month twice.
     """
     with _LOCK:
         d = load()
-        bucket = d["released"].setdefault(month, {})
-        before = bucket.get(slug, False)
+        have = set(d["released"].get(slug, []))
+        before = len(have)
         if on:
-            bucket[slug] = True
+            have |= {x for x in days if _d(x)}
         else:
-            bucket.pop(slug, None)
-        if not bucket:
-            d["released"].pop(month, None)
+            have -= set(days)
+        if have:
+            d["released"][slug] = sorted(have)
+        else:
+            d["released"].pop(slug, None)
         save(d)
-        audit("release", f"{month}/{slug}", before, on)
+        audit("release", f"{slug} {'+' if on else '-'}{len(days)}",
+              before, len(have))
+        return len(have)
+
+
+def released_days(d: Dict[str, Any], slug: str) -> List[str]:
+    return list(d.get("released", {}).get(slug, []))
 
 
 def is_released(d: Dict[str, Any], month: str, slug: str) -> bool:
-    return bool(d.get("released", {}).get(month, {}).get(slug))
+    """True when any day of that month has been released."""
+    return any(x.startswith(month) for x in released_days(d, slug))
+
+
+def set_autopublish(slug: str, on: bool) -> None:
+    """Whether an attribution upload pushes straight through to this agency."""
+    with _LOCK:
+        d = load()
+        if on:
+            d["autopub"][slug] = True
+        else:
+            d["autopub"].pop(slug, None)
+        save(d)
+        audit("autopublish", slug, None, on)
+
+
+def autopublish_on(d: Dict[str, Any], slug: str) -> bool:
+    return bool(d.get("autopub", {}).get(slug))
+
+
+def revenue_for_days(d: Dict[str, Any], days: List[str]) -> float:
+    """
+    Revenue across an arbitrary set of days, honouring manual months.
+
+    A manual month has no per-day detail, so each released day inside it
+    carries an equal share. Releasing ten days of a $3,000 month hands over
+    $1,000, never the whole figure.
+    """
+    total = 0.0
+    by_month: Dict[str, int] = {}
+    for day in days:
+        if not _d(day):
+            continue
+        m = month_of(day)
+        if m in d["months"]:
+            by_month[m] = by_month.get(m, 0) + 1
+        elif day in d["sales"]:
+            total += float(d["sales"][day])
+    for m, n in by_month.items():
+        total += float(d["months"][m]["revenue"]) * (n / days_in_month(m))
+    return round(total, 2)
 
 
 def tag_rows(rows: List[Dict[str, Any]], slug: str) -> List[Dict[str, Any]]:

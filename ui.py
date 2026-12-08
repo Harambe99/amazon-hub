@@ -255,6 +255,15 @@ input:disabled,select:disabled{opacity:.4;background:var(--surface-3)}
   .cal__v{font-size:var(--t-xs)}
 }
 
+.modal{position:fixed;inset:0;background:rgba(22,24,28,.45);z-index:90;
+ display:flex;align-items:flex-start;justify-content:center;padding:var(--s5);
+ overflow:auto}
+.modal__b{background:var(--surface);border:1px solid var(--line);
+ border-radius:var(--r);padding:var(--s5);max-width:980px;width:100%}
+.modal__b h3{margin:0 0 4px;font:650 var(--t-n2)/1.2 var(--f-ui)}
+.cal__d.is-picked{outline:2px solid var(--accent);outline-offset:-2px}
+.cal__d.is-picked .cal__n{color:var(--accent-ink)}
+
 @media (max-width:900px){
   .sheet{grid-template-columns:1fr}
   .fun{grid-template-columns:repeat(2,1fr)}
@@ -449,6 +458,80 @@ function say(host, text, kind){
   host.replaceChildren(n);
 }
 
+
+/* Which revenue days this agency may be measured on. Reuses the revenue
+   calendar so the thing you click is the thing you are deciding about. */
+function releasePicker(agency, released, msg){
+  const back = el("div", {class:"modal"});
+  const box = el("div", {class:"modal__b"});
+  add(box, el("h3", null, "Revenue days for " + agency.name));
+  add(box, el("p", {class:"sub"},
+    "Only released days count towards what this agency is credited. When "
+    + "another agency starts, give each of them the days their own work "
+    + "could have moved rather than the whole month twice."));
+
+  const sales = new Map((DATA.sales_days || []).map(x => [x.date, x.sales]));
+  if (!sales.size) {
+    add(box, el("div", {class:"alert alert--warn"},
+      "No revenue has been uploaded yet, so there is nothing to release."));
+  }
+  const chosen = new Set(released);
+  const grid = el("div");
+  const paint = () => {
+    grid.replaceChildren();
+    const cal = calendar(DATA.range.start, DATA.range.end, sales);
+    /* Each cell carries its own date, so this never depends on walk order. */
+    cal.querySelectorAll("[data-day]").forEach(cell => {
+      const dy = cell.getAttribute("data-day");
+      cell.style.cursor = "pointer";
+      if (chosen.has(dy)) cell.classList.add("is-picked");
+      cell.onclick = () => {
+        chosen.has(dy) ? chosen.delete(dy) : chosen.add(dy);
+        paint(); sync();
+      };
+    });
+    add(grid, cal);
+  };
+  add(box, grid);
+
+  const bar = el("div");
+  bar.style.cssText = "display:flex;gap:8px;margin-top:var(--s4);align-items:center";
+  const count = el("span", {class:"sub"});
+  const sync = () => { count.textContent = chosen.size + " day(s) selected"; };
+  sync();
+  const all = el("button", {class:"btn", type:"button"}, "Select all with revenue");
+  all.onclick = () => { [...sales.keys()].forEach(k => chosen.add(k)); paint(); sync(); };
+  const none = el("button", {class:"btn", type:"button"}, "Clear");
+  none.onclick = () => { chosen.clear(); paint(); sync(); };
+  const save = el("button", {class:"btn btn--go", type:"button"}, "Save");
+  save.onclick = async () => {
+    const add_ = [...chosen].filter(x => !released.has(x));
+    const del_ = [...released].filter(x => !chosen.has(x));
+    if (add_.length) {
+      const o = await post("/api/release",
+        {agency: agency.slug, days: add_.join(","), on:"1"}, save);
+      if (o.error) return say(msg, o.error, "err");
+    }
+    if (del_.length) {
+      const o = await post("/api/release",
+        {agency: agency.slug, days: del_.join(","), on:"0"}, save);
+      if (o.error) return say(msg, o.error, "err");
+    }
+    back.remove();
+    say(msg, chosen.size + " revenue day(s) released to " + agency.name
+             + ". Press Publish to push it.", "info");
+    load();
+  };
+  const cancel = el("button", {class:"btn", type:"button"}, "Cancel");
+  cancel.onclick = () => back.remove();
+  add(bar, all, none, el("span", {class:"sp"}), count, cancel, save);
+  add(box, bar);
+
+  back.onclick = e => { if (e.target === back) back.remove(); };
+  add(back, box);
+  document.body.append(back);
+}
+
 function viewMgmt(root){
   root.replaceChildren();
   const msg = el("div"); add(root, msg);
@@ -574,38 +657,27 @@ function viewMgmt(root){
       const mine = tots[a.slug] || {sales:0, clicks:0};
       add(tr, el("td", {class:"num"}, m(mine.sales)));
 
-      /* Incremental is computed from the same figures as the dashboard.
-         Nothing to type unless you want to disagree with it. */
+      /* Incremental is computed from the days you release, so there is
+         nothing to type. The calendar below is where you choose them. */
       const cv = ((DATA.credit_view || {})[a.slug]) || {};
       const months = (DATA.months_with_rows || {})[a.slug] || [];
+      const rel = new Set((DATA.released || {})[a.slug] || []);
       const c4 = el("td");
       if (!months.length) {
         add(c4, el("span", {class:"sub"}, "no data yet"));
       } else {
         months.forEach(mo => {
           const v = cv[mo] || {};
+          const amt = v.override != null ? v.override : v.amount;
           const line = el("div");
           line.style.cssText = "display:flex;align-items:center;gap:6px;margin-bottom:3px";
-          const amt = v.override != null ? v.override : v.amount;
-          const lbl = el("span", {class:"num"},
-            monthLabel(mo) + "  " + (amt == null ? "\u2014" : m(amt)));
-          add(line, lbl);
+          add(line, el("span", {class:"num"},
+            monthLabel(mo) + "  " + (amt == null ? "\u2014" : m(amt))));
           if (v.override != null)
             add(line, el("span", {class:"chip chip--warn"}, "override"));
-          const sw = el("button",
-            {class:"chip " + (v.released ? "chip--ok" : "chip--void"),
-             type:"button", title: v.released
-               ? "Released. Click to withhold again."
-               : "Withheld. Click to release once the month closes."},
-            v.released ? "released" : "held");
-          sw.style.cursor = "pointer";
-          sw.onclick = async () => {
-            const o = await post("/api/release",
-              {month: mo, agency: a.slug, on: v.released ? "0" : "1"}, sw);
-            if (o.error) return say(msg, o.error, "err");
-            say(msg, o.detail, "info"); load();
-          };
-          add(line, sw);
+          const n = v.released_days || 0;
+          add(line, el("span", {class:"chip " + (n ? "chip--ok" : "chip--void")},
+                       n ? n + " day" + (n === 1 ? "" : "s") : "no days"));
           const ov = el("button", {class:"btn", type:"button"},
                         v.override != null ? "edit" : "override");
           ov.style.cssText = "padding:3px 7px;font-size:var(--t-xs)";
@@ -614,7 +686,8 @@ function viewMgmt(root){
                       : (v.amount == null ? "" : v.amount);
             const got = window.prompt(
               "Incremental credited to " + a.name + " for " + monthLabel(mo)
-              + ".\nComputed: " + (v.amount == null ? "not yet calculable" : m(v.amount))
+              + ".\nComputed from " + n + " released day(s): "
+              + (v.amount == null ? "not yet calculable" : m(v.amount))
               + "\n\nLeave blank to use the computed figure.", cur);
             if (got === null) return;
             const o = got.trim() === ""
@@ -626,15 +699,33 @@ function viewMgmt(root){
           add(line, ov);
           add(c4, line);
         });
+        const pick = el("button", {class:"btn", type:"button"},
+                        "Choose revenue days");
+        pick.style.cssText = "padding:4px 8px;font-size:var(--t-xs);margin-top:4px";
+        pick.onclick = () => releasePicker(a, rel, msg);
+        add(c4, pick);
       }
       add(tr, c4);
 
       const c5 = el("td");
+      const auto = !!((DATA.autopub || {})[a.slug]);
+      const at = el("button",
+        {class:"chip " + (auto ? "chip--ok" : "chip--void"), type:"button",
+         title: auto
+           ? "Attribution reaches them the moment an upload lands. Click to stop."
+           : "Attribution only moves when you press Publish. Click to automate."},
+        auto ? "auto" : "manual");
+      at.style.cssText = "cursor:pointer;margin-bottom:4px;display:block";
+      at.onclick = async () => {
+        const o = await post("/api/autopublish",
+                             {agency: a.slug, on: auto ? "0" : "1"}, at);
+        if (o.error) return say(msg, o.error, "err");
+        say(msg, o.detail, "info"); load();
+      };
+      add(c5, at);
       const pb = el("button", {class:"btn btn--go"}, "Publish");
       if (!DATA.can_publish) { pb.disabled = true;
         pb.title = "Set AGENCY_BASE_URL and PUBLISH_SECRET to publish."; }
-      pb.title = pb.title || "Push every month of attribution. Incremental "
-                           + "only goes for months marked released.";
       pb.onclick = async () => {
         const o = await post("/api/publish", {agency: a.slug}, pb);
         if (o.error) return say(msg, o.error, "err");
@@ -866,6 +957,7 @@ function calendar(start, end, map){
       const has = map.has(dy), v = has ? map.get(dy) : null;
       const cell = el("div", {class:"cal__d" + (has ? "" : " is-void")
                                      + (v === 0 ? " is-zero" : "")});
+      cell.setAttribute("data-day", dy);
       cell.setAttribute("title", shortDate(dy) + " \u2014 "
         + (has ? m(v) : "not uploaded"));
       add(cell, el("span", {class:"cal__n"}, String(Number(dy.slice(8,10)))));

@@ -267,13 +267,15 @@ async def upload(admin: str = Form(...), file: UploadFile = File(...),
                 store.log_upload(kind, file.filename, n, f"day {d}")
                 store.audit("upload-daily", f"{file.filename} -> {d}",
                             after={"rows": n, "replaced": existed})
+                pushed = try_autopublish(agency)
                 return {"ok": True, "kind": kind, "rows": n, "scope": "daily",
-                        "day": d, "replaced": existed,
+                        "day": d, "replaced": existed, "autopublish": pushed,
                         "detail": (f"{n} ad groups stored for {d} under "
                                    f"{agency}."
                                    + (f" This replaced {agency}'s earlier rows "
                                       f"for that day; other agencies were left "
-                                      f"alone." if existed else ""))}
+                                      f"alone." if existed else "")
+                                   + (f" {pushed}." if pushed else ""))}
             if start and end:
                 a, b = _iso(start, "start"), _iso(end, "end")
                 if b < a:
@@ -424,33 +426,52 @@ async def credit(admin: str = Form(...), month: str = Form(...),
 
 
 @app.post("/api/release")
-async def release(admin: str = Form(...), month: str = Form(...),
-                  agency: str = Form(...), on: str = Form("1")):
+async def release(admin: str = Form(...), agency: str = Form(...),
+                  days: str = Form(""), month: str = Form(""),
+                  on: str = Form("1")):
     """
-    Let revenue-derived figures reach this agency for this month.
+    Choose which revenue days may reach this agency.
 
-    Off for every month until you say so. Attribution publishes freely because
-    it is their own traffic; incremental is derived from your revenue and only
-    means anything once the month is complete.
+    Pass days as a comma-separated list, or a month to take all of its days at
+    once. Nothing revenue-derived reaches an agency until a day is released.
     """
     require_admin(admin)
-    m = _month(month)
     sl = agency.strip()
     d = store.load()
     if sl not in d["agencies"]:
         raise HTTPException(400, f"Unknown agency {sl!r}.")
     want = on.strip() not in ("0", "false", "no")
-    store.set_release(m, sl, want)
-    if not want:
-        return {"ok": True, "released": False,
-                "detail": f"{m} incremental withheld from {sl} again. "
-                          f"Publish to push the change."}
-    amt = effective_credit(store.load(), m, sl)
-    return {"ok": True, "released": True, "amount": amt,
-            "detail": (f"{m} incremental released to {sl}: "
-                       + ("not yet calculable — no baseline or no uplift"
-                          if amt is None else f"{amt:,.2f}")
-                       + ". Publish to push it.")}
+    picked: List[str] = []
+    if month.strip():
+        m = _month(month)
+        picked = [f"{m}-{i:02d}" for i in range(1, store.days_in_month(m) + 1)]
+    for x in days.split(","):
+        x = x.strip()
+        if x:
+            picked.append(_iso(x, "day"))
+    if not picked:
+        raise HTTPException(400, "Pass days=YYYY-MM-DD,... or month=YYYY-MM.")
+    total = store.set_released_days(sl, picked, want)
+    return {"ok": True, "released_total": total, "changed": len(picked),
+            "detail": (f"{len(picked)} day(s) {'released to' if want else 'withheld from'} "
+                       f"{sl}. {total} day(s) released in total. "
+                       f"Publish to push the change.")}
+
+
+@app.post("/api/autopublish")
+async def autopublish(admin: str = Form(...), agency: str = Form(...),
+                      on: str = Form("1")):
+    """Push attribution to this agency the moment an upload lands."""
+    require_admin(admin)
+    sl = agency.strip()
+    if sl not in store.load()["agencies"]:
+        raise HTTPException(400, f"Unknown agency {sl!r}.")
+    want = on.strip() not in ("0", "false", "no")
+    store.set_autopublish(sl, want)
+    return {"ok": True, "autopublish": want,
+            "detail": (f"Attribution will now reach {sl} automatically on "
+                       f"upload." if want else
+                       f"{sl} will only update when you press Publish.")}
 
 
 # ---------------------------------------------------------------- publish
@@ -465,29 +486,43 @@ def _months_with_rows(d: Dict[str, Any], slug: str) -> List[str]:
 
 def auto_credit(d: Dict[str, Any], month: str, slug: str) -> Dict[str, Any]:
     """
-    This agency's share of the month's incremental, by its share of attributed
-    sales. Computed from the same figures on the internal dashboard — there is
-    nothing to type unless you want to disagree with it.
+    This agency's share of incremental, measured over ONLY the revenue days
+    released to them, and apportioned by their share of attributed sales on
+    those same days.
 
-    Returns None for the amount whenever the honest answer is "not known yet":
-    no baseline, no uplift, or nothing attributed to anyone.
+    Scoping both sides to the same days is the point. When a second agency
+    starts mid-month, each is measured against the stretch their own work
+    could plausibly have moved — not against the whole month twice.
     """
-    a = f"{month}-01"
-    b = f"{month}-{store.days_in_month(month):02d}"
-    revenue, _, _, basis = store.revenue_for_range(d, a, b)
-    baseline = float(d["settings"].get("baseline_monthly") or 0)
-    days = store.days_in_range(a, b)
-    inc = parse.incremental(revenue, baseline, days, days_with_data=days)
-    totals = store.agency_totals(d, a, b)
-    mine = float(totals.get(slug, {}).get("sales", 0.0))
-    everyone = round(sum(float(v.get("sales", 0.0)) for v in totals.values()), 2)
+    days = [x for x in store.released_days(d, slug) if x.startswith(month)]
+    if not days:
+        return {"amount": None, "share": None, "attributed": 0.0,
+                "attributed_all": 0.0, "incremental": 0.0,
+                "baseline_set": False, "released_days": 0, "revenue": 0.0}
+    days.sort()
+    revenue = store.revenue_for_days(d, days)
+    baseline_monthly = float(d["settings"].get("baseline_monthly") or 0)
+    # Pro-rate the baseline to the same days, or a short window looks like a
+    # loss and a long one like a win.
+    baseline = baseline_monthly * len(days) / store.days_in_month(month)
+    incremental = round(revenue - baseline, 2)
+
+    mine = everyone = 0.0
+    for day in days:
+        for r in d["daily"].get(day, []):
+            v = float(r.get("sales", 0.0) or 0.0)
+            everyone += v
+            if (r.get("agency") or "") == slug:
+                mine += v
+    mine, everyone = round(mine, 2), round(everyone, 2)
     share = (mine / everyone) if everyone > 0 else None
     amount = None
-    if inc["baseline_set"] and inc["incremental"] > 0 and share is not None:
-        amount = round(inc["incremental"] * share, 2)
+    if baseline_monthly > 0 and incremental > 0 and share is not None:
+        amount = round(incremental * share, 2)
     return {"amount": amount, "share": share, "attributed": mine,
-            "attributed_all": everyone, "incremental": inc["incremental"],
-            "baseline_set": inc["baseline_set"], "revenue_basis": basis}
+            "attributed_all": everyone, "incremental": incremental,
+            "baseline_set": baseline_monthly > 0,
+            "released_days": len(days), "revenue": revenue}
 
 
 def effective_credit(d: Dict[str, Any], month: str, slug: str) -> Optional[float]:
@@ -521,6 +556,60 @@ def _push(ag: Dict[str, Any], payload: Dict[str, Any]) -> tuple:
         return False, f"{e.code}: {e.read(500).decode('utf-8', 'replace')}"
     except Exception as e:                      # noqa: BLE001 - surface anything
         return False, str(e)
+
+
+
+def try_autopublish(slug: str) -> Optional[str]:
+    """
+    Push attribution straight through after an upload, if this agency is set
+    to auto-publish.
+
+    Never raises. An upload that stored fine must not report failure because a
+    downstream push did — the data is safe either way, and the next publish
+    will carry it. The outcome is returned so the uploader is told.
+    """
+    if not (AGENCY_BASE_URL and PUBLISH_SECRET):
+        return None
+    try:
+        d = store.load()
+        if not store.autopublish_on(d, slug):
+            return None
+        ag = d["agencies"].get(slug)
+        if not ag:
+            return None
+        tags = {t["adgroup"]: t for t in d["tags"]}
+        sent, bad = [], []
+        for m in _months_with_rows(d, slug):
+            a = f"{m}-01"
+            b = f"{m}-{store.days_in_month(m):02d}"
+            rows_raw, covered = store.adgroups_in_range(d, a, b, agency=slug)
+            rows = []
+            for r in rows_raw:
+                t = tags.get(r["adgroup"], {})
+                rows.append({**parse.funnel(r), "asin": t.get("asin", ""),
+                             "tag_id": t.get("tag_id", "")})
+            rows.sort(key=lambda r: (-r["sales"], -r["clicks"], r["adgroup"]))
+            tot = parse.funnel({**{k: sum(r[k] for r in rows) for k in
+                                   ("clicks", "dpv", "atc", "purchases",
+                                    "sales", "brb")}, "adgroup": "TOTAL"})
+            rel = store.is_released(d, m, slug)
+            ok, body = _push(ag, {
+                "agency": {"slug": slug, "name": ag["name"]},
+                "month": m,
+                "credited_incremental": effective_credit(d, m, slug) if rel else None,
+                "rows": rows, "totals": tot,
+                "days_with_data": len(covered),
+                "published_at": datetime.now(timezone.utc).isoformat(
+                    timespec="seconds"),
+            })
+            (sent if ok else bad).append(m if ok else f"{m}:{body[:80]}")
+        store.record_publish(slug, sent, not bad, "auto; " + ("; ".join(bad) or "ok"))
+        if bad:
+            return f"auto-publish FAILED for {', '.join(bad)}"
+        return f"auto-published to {ag['name']}: {', '.join(sent)}" if sent else None
+    except Exception as e:                      # noqa: BLE001
+        log.warning("autopublish failed for %s: %s", slug, e)
+        return f"auto-publish failed: {e}"
 
 
 @app.post("/api/publish")
@@ -568,6 +657,8 @@ async def publish(admin: str = Form(...), agency: str = Form(...),
         credited = effective_credit(d, m, sl) if released else None
         if not released:
             held.append(m)
+        elif credited is None:
+            held.append(f"{m} (released, not yet calculable)")
         ok, body = _push(ag, {
             "agency": {"slug": sl, "name": ag["name"]},
             "month": m,
@@ -883,6 +974,7 @@ async def data(token: str = Query(...), start: str = Query(""), end: str = Query
         "agency_totals": store.agency_totals(d, a, b),
         "credits": d["credits"],
         "released": d.get("released", {}),
+        "autopub": d.get("autopub", {}),
         # Per agency, per month: what the hub would credit, whether you have
         # overridden it, and whether it is allowed out yet.
         "credit_view": {
