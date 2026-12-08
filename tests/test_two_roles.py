@@ -475,3 +475,41 @@ def test_no_wipe_control_exists_anywhere_in_the_ui(tmp_path):
         low = html.lower()
         assert "/api/reset" not in low
         assert "confirm=wipe" not in low.replace('"', "").replace(" ", "")
+
+
+def test_upload_page_states_that_it_takes_sales_exports(tmp_path):
+    """
+    An automation reported 'your upload page only takes the Attribution files'.
+    It was wrong about the server but right about the page: the only visible
+    controls were Agency and Day. The page must say what it accepts.
+    """
+    import ui as _ui
+    html = _ui.upload_page("t")
+    low = html.lower()
+    assert "sales" in low and "seller central" in low
+    assert "attribution" in low
+    # And it must tell the reader when Agency/Day do not apply.
+    assert "not used" in low
+
+
+def test_sales_export_uploads_with_no_agency_and_no_day(tmp_path):
+    """The agency requirement applies to ad-group files only."""
+    from fastapi.testclient import TestClient
+    store, app = boot("internal", tmp_path / "int.json",
+                      UPLOAD_TOKEN="up-" + "0" * 24)
+    c = TestClient(app.app)
+    up = os.environ["UPLOAD_TOKEN"]
+    csv = "Date,Ordered product sales\n2026-12-01,412.50\n2026-12-02,388.10\n"
+    r = c.post("/api/upload", data={"admin": up},
+               files={"file": ("sales.csv", csv, "text/csv")})
+    assert r.status_code == 200, r.text
+    assert store.load()["sales"] == {"2026-12-01": 412.5, "2026-12-02": 388.1}
+
+    # An ad-group file still demands one.
+    ag = ('"Ad group","Channel","Publisher","Click-throughs","Total DPV",'
+          '"Total ATC","Total purchases","Total product sales",'
+          '"Brand Referral Bonus"\nscaleX1,Social,FB,1,1,0,0,"$0.00","$0.00"\n')
+    bad = c.post("/api/upload", data={"admin": up, "day": "2026-12-01"},
+                 files={"file": ("ag.csv", ag, "text/csv")})
+    assert bad.status_code == 400
+    assert "agency" in bad.json()["detail"].lower()

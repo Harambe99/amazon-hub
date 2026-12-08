@@ -1626,7 +1626,7 @@ main{max-width:860px}
  border:1px solid var(--line);background:var(--surface-2);color:var(--ink-3);cursor:pointer}
 .days button.miss{background:var(--warn-tint);border-color:#E7D4A4;color:var(--warn)}
 .days button[aria-pressed=true]{background:var(--ink);color:#FFFAF0;border-color:var(--ink)}
-table{width:100%;border-collapse:collapse;font-size:var(--t-sm);margin-top:var(--s3)}
+table{width:100%;border-collapse:collapse;font-size:var(--t-sm);margin-top:var(--s3)}\n#kinds td:first-child{font-weight:600}\ninput:disabled,select:disabled{opacity:.45}
 th{font:650 var(--t-cap)/1 var(--f-ui);letter-spacing:.09em;text-transform:uppercase;
  color:var(--ink-3);text-align:left;padding:7px 8px;border-bottom:1px solid var(--line)}
 td{padding:7px 8px;border-bottom:1px solid var(--line)}
@@ -1642,10 +1642,22 @@ td{padding:7px 8px;border-bottom:1px solid var(--line)}
 <main>
   <div class=card>
     <h1>Upload an Amazon export</h1>
-    <p class=sub style="margin:0">The file's own header decides what it is, so the
-      filename does not matter. Re-uploading a day you already sent replaces it,
-      so running twice is safe.</p>
+    <p class=sub style="margin:0">This page takes <b>three</b> kinds of export.
+      The file's own header decides which, so the filename does not matter.
+      Re-uploading a day you already sent replaces it, so running twice is safe.</p>
+    <table id=kinds>
+      <thead><tr><th>Export</th><th>Where from</th><th>Agency</th><th>Day</th></tr></thead>
+      <tbody>
+        <tr><td>Attribution &mdash; ad groups</td><td>Attribution &rarr; Campaigns</td>
+            <td>required</td><td>required</td></tr>
+        <tr><td>Attribution &mdash; tags</td><td>Attribution &rarr; Tags</td>
+            <td>not used</td><td>not used</td></tr>
+        <tr><td>Sales / revenue</td><td>Seller Central business or sales report</td>
+            <td>not used</td><td>not used &mdash; dates are read from the file</td></tr>
+      </tbody>
+    </table>
     <div class=grid id=form></div>
+    <div id=kind></div>
     <div id=out role=status aria-live=polite></div>
   </div>
   <div class=card id=gaps></div>
@@ -1666,6 +1678,43 @@ function el(tag, attrs, text){
 }
 function add(p, ...k){ k.forEach(x => x != null && p.append(x)); return p; }
 
+/* Mirrors parse.sniff on the server. Advisory only — the server decides. */
+function kindOf(header){
+  const head = header.replace(/^\uFEFF/, "").toLowerCase();
+  const cells = head.split(",").map(c => c.replace(/^"|"$/g, "").trim());
+  const has = n => cells.includes(n);
+  if (has("attribution tags") && has("ad group")) return "TAGS";
+  if (has("ad group") && (has("total purchases") || has("click-throughs")))
+    return "ADGROUPS";
+  const dateish = cells.some(c => /date|time/.test(c));
+  const amountish = cells.some(c => /sales|revenue|amount|total/.test(c));
+  if (dateish && amountish) return "SALES";
+  return "UNKNOWN";
+}
+
+function classify(f){
+  const host = $("#kind");
+  if (!f) { host.replaceChildren(); return; }
+  const r = new FileReader();
+  r.onload = () => {
+    const kind = kindOf(String(r.result).split(/\r?\n/)[0] || "");
+    const needsDay = kind === "ADGROUPS";
+    $("#agency").disabled = !needsDay;
+    $("#day").disabled = !needsDay;
+    const msg = {
+      ADGROUPS: "Ad-group export. Set Agency and Day below.",
+      TAGS: "Tags export \u2014 link mapping. Agency and Day are not used.",
+      SALES: "Sales export. Agency and Day are not used; dates come from the file.",
+      UNKNOWN: "Header not recognised. The server will reject this unless it is "
+             + "an Attribution or sales export.",
+    }[kind];
+    host.replaceChildren(el("div",
+      {class:"alert alert--" + (kind === "UNKNOWN" ? "warn" : "info")},
+      "DETECTED " + kind + " \u2014 " + msg));
+  };
+  r.readAsText(f.slice(0, 4096));
+}
+
 async function boot(){
   const r = await fetch("/api/upload-context?token=" + encodeURIComponent(TOKEN));
   if (!r.ok) { return note($("#out"), "That link is not valid.", "err"); }
@@ -1684,6 +1733,7 @@ function draw(){
   const wrap = (lab, node) => add(el("div"), el("label", null, lab), node);
 
   const file = el("input", {type:"file", id:"file", accept:".csv,.txt,.tsv"});
+  file.onchange = () => classify(file.files[0]);
   const ag = el("select", {id:"agency"});
   (CTX.agencies || []).forEach(a => add(ag, el("option", {value:a.slug}, a.name)));
   if (!(CTX.agencies || []).length)
