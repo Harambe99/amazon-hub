@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -49,6 +50,8 @@ MAX_AUDIT_LOG = 500
 # write goes through this lock so a concurrent upload cannot lose the other's
 # changes.
 _LOCK = threading.RLock()
+
+_MONTH_KEY = re.compile(r"^\d{4}-\d{2}$")
 
 
 class StoreUnreadable(RuntimeError):
@@ -95,6 +98,31 @@ def _quarantine(reason: str) -> Path:
     return dest
 
 
+
+def _migrate_released(d: Dict[str, Any]) -> None:
+    """
+    `released` was {month: {slug: bool}} and is now {slug: [day, ...]}.
+
+    Both are dicts, so the type check above waves the old one through and the
+    new reader finds nothing — an agency's releases would vanish without a
+    word. Convert a month-level true into every day of that month, which is
+    what it meant.
+    """
+    rel = d.get("released") or {}
+    if not rel or not all(_MONTH_KEY.match(k) for k in rel):
+        return
+    out: Dict[str, List[str]] = {}
+    for month, slugs in rel.items():
+        if not isinstance(slugs, dict):
+            continue
+        for slug, on in slugs.items():
+            if on:
+                out.setdefault(slug, []).extend(
+                    f"{month}-{i:02d}"
+                    for i in range(1, days_in_month(month) + 1))
+    d["released"] = {k: sorted(set(v)) for k, v in out.items()}
+
+
 def load() -> Dict[str, Any]:
     if not STORE_PATH.exists():
         d = json.loads(json.dumps(EMPTY_AGENCY if IS_AGENCY else EMPTY))
@@ -127,6 +155,7 @@ def load() -> Dict[str, Any]:
         if not isinstance(d.get(k), type(v)):
             d[k] = json.loads(json.dumps(v))
     if not IS_AGENCY:
+        _migrate_released(d)
         # An agency box has no baseline and no commission rate. Seeding them
         # from the environment would write commercial terms onto a disk the
         # agency's own reports are served from.

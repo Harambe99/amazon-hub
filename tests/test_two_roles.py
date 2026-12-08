@@ -731,3 +731,31 @@ def test_a_failed_autopublish_never_fails_the_upload(tmp_path, monkeypatch):
     assert r.status_code == 200, "upload must survive a failed push"
     assert store.load()["daily"]["2026-11-15"], "the day must still be stored"
     assert "FAILED" in (r.json().get("autopublish") or ""), "and must say so"
+
+
+def test_old_month_level_releases_are_migrated_not_dropped(tmp_path):
+    """
+    `released` changed shape from {month:{slug:bool}} to {slug:[days]}. Both
+    are dicts, so the schema check waves the old one through and the new
+    reader finds nothing — an agency's releases would vanish silently.
+    """
+    import json as _json
+    path = tmp_path / "old.json"
+    _json.dump({"released": {"2026-11": {"scalex": True, "agency-b": False}}},
+               open(path, "w"))
+    store, _ = boot("internal", path)
+    rel = store.load()["released"]
+    assert rel["scalex"][0] == "2026-11-01"
+    assert rel["scalex"][-1] == "2026-11-30"
+    assert len(rel["scalex"]) == 30
+    assert "agency-b" not in rel          # it was false; it stays unreleased
+    assert store.is_released(store.load(), "2026-11", "scalex") is True
+
+
+def test_the_new_release_shape_passes_through_untouched(tmp_path):
+    import json as _json
+    path = tmp_path / "new.json"
+    _json.dump({"released": {"scalex": ["2026-12-01", "2026-12-02"]}},
+               open(path, "w"))
+    store, _ = boot("internal", path)
+    assert store.load()["released"] == {"scalex": ["2026-12-01", "2026-12-02"]}
