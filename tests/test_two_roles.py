@@ -40,7 +40,7 @@ def boot(role, store_path, **env):
 def _clean_env():
     keep = {k: os.environ.get(k) for k in
             ("HUB_ROLE", "DATA_STORE_PATH", "DEFAULT_BASELINE_MONTHLY",
-             "DEFAULT_COMMISSION_PCT")}
+             "DEFAULT_COMMISSION_PCT", "RESET_SECRET", "UPLOAD_TOKEN")}
     yield
     for k, v in keep.items():
         if v is None:
@@ -262,18 +262,22 @@ def test_receive_requires_the_publish_secret(tmp_path):
 def test_reset_refuses_without_the_literal_confirm_word(tmp_path):
     """An irreversible wipe must not be one stray request away."""
     from fastapi.testclient import TestClient
-    store, app = boot("internal", tmp_path / "int.json")
+    store, app = boot("internal", tmp_path / "int.json",
+                      RESET_SECRET="rs-" + "0" * 24)
     adm = os.environ["ADMIN_TOKEN"]
+    sec = os.environ["RESET_SECRET"]
     c = TestClient(app.app)
     store.set_month_revenue("2026-11", 21235.19)
     for bad in ("", "yes", "wipe", "WIP", "WIPEE", "true", "1"):
-        r = c.post("/api/reset", data={"admin": adm, "confirm": bad})
+        r = c.post("/api/reset", data={"admin": adm, "secret": sec,
+                                       "confirm": bad})
         assert r.status_code == 400, bad
     assert store.load()["months"]          # still there
     # Surrounding whitespace is tolerated: a copy-pasted space is not a reason
     # to refuse a wipe the operator clearly meant.
     assert c.post("/api/reset",
-                  data={"admin": adm, "confirm": "  WIPE  "}).status_code == 200
+                  data={"admin": adm, "secret": sec,
+                        "confirm": "  WIPE  "}).status_code == 200
 
 
 def test_reset_clears_data_but_keeps_agencies_and_their_tokens(tmp_path):
@@ -282,8 +286,10 @@ def test_reset_clears_data_but_keeps_agencies_and_their_tokens(tmp_path):
     already in their hands. A data wipe must not do that by accident.
     """
     from fastapi.testclient import TestClient
-    store, app = boot("internal", tmp_path / "int.json")
+    store, app = boot("internal", tmp_path / "int.json",
+                      RESET_SECRET="rs-" + "0" * 24)
     adm = os.environ["ADMIN_TOKEN"]
+    sec = os.environ["RESET_SECRET"]
     c = TestClient(app.app)
     tok = c.post("/api/agency", data={"admin": adm, "name": "ScaleX"}).json()["token"]
     store.upsert_tags([{"adgroup": "g1", "tag_id": "T", "asin": "B0X",
@@ -293,7 +299,8 @@ def test_reset_clears_data_but_keeps_agencies_and_their_tokens(tmp_path):
     store.set_month_revenue("2026-11", 21235.19)
     store.set_credit("2026-11", "scalex", 500.0)
 
-    r = c.post("/api/reset", data={"admin": adm, "confirm": "WIPE"})
+    r = c.post("/api/reset", data={"admin": adm, "secret": sec,
+                                   "confirm": "WIPE"})
     assert r.status_code == 200, r.text
     d = store.load()
     assert d["tags"] == [] and d["daily"] == {} and d["months"] == {}
@@ -305,12 +312,13 @@ def test_reset_clears_data_but_keeps_agencies_and_their_tokens(tmp_path):
 
 def test_reset_can_be_told_to_drop_agencies_too(tmp_path):
     from fastapi.testclient import TestClient
-    store, app = boot("internal", tmp_path / "int.json")
+    store, app = boot("internal", tmp_path / "int.json",
+                      RESET_SECRET="rs-" + "0" * 24)
     adm = os.environ["ADMIN_TOKEN"]
     c = TestClient(app.app)
     c.post("/api/agency", data={"admin": adm, "name": "ScaleX"})
-    c.post("/api/reset", data={"admin": adm, "confirm": "WIPE",
-                               "keep_agencies": "0"})
+    c.post("/api/reset", data={"admin": adm, "secret": os.environ["RESET_SECRET"],
+                               "confirm": "WIPE", "keep_agencies": "0"})
     assert store.load()["agencies"] == {}
 
 
@@ -415,3 +423,55 @@ def test_upload_page_is_absent_on_an_agency_box(tmp_path):
     c = TestClient(app.app)
     assert c.get("/upload",
                  params={"token": os.environ["UPLOAD_TOKEN"]}).status_code == 404
+
+
+def test_wipe_needs_the_reset_secret_not_just_the_admin_token(tmp_path):
+    """
+    The admin link gets pasted into browsers, chats and bookmarks. Holding it
+    must not be enough to empty the store.
+    """
+    from fastapi.testclient import TestClient
+    store, app = boot("internal", tmp_path / "int.json",
+                      RESET_SECRET="rs-" + "0" * 24)
+    adm = os.environ["ADMIN_TOKEN"]
+    c = TestClient(app.app)
+    store.set_month_revenue("2026-11", 21235.19)
+
+    assert c.post("/api/reset", data={"admin": adm,
+                                      "confirm": "WIPE"}).status_code == 401
+    assert c.post("/api/reset", data={"admin": adm, "secret": "wrong",
+                                      "confirm": "WIPE"}).status_code == 401
+    assert c.post("/api/reset", data={"admin": adm, "secret": adm,
+                                      "confirm": "WIPE"}).status_code == 401
+    assert store.load()["months"]                 # nothing was removed
+
+    ok = c.post("/api/reset", data={"admin": adm,
+                                    "secret": os.environ["RESET_SECRET"],
+                                    "confirm": "WIPE"})
+    assert ok.status_code == 200
+    assert store.load()["months"] == {}
+
+
+def test_wipe_is_disabled_when_no_reset_secret_is_configured(tmp_path):
+    """Fail closed: an unset secret disables the wipe rather than opening it."""
+    from fastapi.testclient import TestClient
+    os.environ.pop("RESET_SECRET", None)
+    store, app = boot("internal", tmp_path / "int.json")
+    adm = os.environ["ADMIN_TOKEN"]
+    c = TestClient(app.app)
+    store.set_month_revenue("2026-11", 1.0)
+    r = c.post("/api/reset", data={"admin": adm, "secret": "anything",
+                                   "confirm": "WIPE"})
+    assert r.status_code == 503
+    assert store.load()["months"]
+
+
+def test_no_wipe_control_exists_anywhere_in_the_ui(tmp_path):
+    """If it is not in the page, a browser agent cannot stumble into it."""
+    import ui as _ui
+    for html in (_ui.page("t", True, role="internal"),
+                 _ui.page("t", False, role="agency"),
+                 _ui.upload_page("t")):
+        low = html.lower()
+        assert "/api/reset" not in low
+        assert "confirm=wipe" not in low.replace('"', "").replace(" ", "")

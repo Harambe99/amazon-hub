@@ -46,6 +46,11 @@ AGENCY_TOKEN = os.getenv("AGENCY_TOKEN", "")
 # and nothing else — no settings, no publish, no wipe. A bot that gets confused,
 # or a link that leaks, cannot change a number or show a client the wrong one.
 UPLOAD_TOKEN = os.getenv("UPLOAD_TOKEN", "")
+# The wipe needs this ON TOP of the admin token, and there is no button for it
+# anywhere in the UI. Holding the admin link — which is pasted into browsers,
+# chats and bookmarks — must not be enough to empty the store. Unset means the
+# wipe is disabled outright rather than open.
+RESET_SECRET = os.getenv("RESET_SECRET", "")
 PUBLISH_SECRET = os.getenv("PUBLISH_SECRET", "")
 AGENCY_BASE_URL = os.getenv("AGENCY_BASE_URL", "").rstrip("/")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
@@ -488,15 +493,28 @@ async def publish(admin: str = Form(...), agency: str = Form(...),
 
 @app.post("/api/reset")
 async def reset(admin: str = Form(...), confirm: str = Form(""),
-                keep_agencies: str = Form("1"), keep_settings: str = Form("1")):
+                secret: str = Form(""), keep_agencies: str = Form("1"),
+                keep_settings: str = Form("1")):
     """
-    Clear uploaded data. Irreversible, so it will not run without the literal
-    word WIPE — a mistyped token or a stray click cannot empty the store.
+    Clear uploaded data. Three locks, because this cannot be undone:
+
+      1. the admin token
+      2. RESET_SECRET, which is deliberately NOT the admin token and is never
+         put in a browser URL — so holding the admin link is not enough
+      3. the literal word WIPE
+
+    There is no button for this anywhere in the UI, by design.
 
     Agencies and their tokens are kept by default: deleting an agency mints a
     new token, which silently breaks the link already handed to them.
     """
     require_admin(admin)
+    if not RESET_SECRET:
+        raise HTTPException(503, "The wipe is disabled on this service: "
+                                 "RESET_SECRET is not configured.")
+    if not _eq(secret or "", RESET_SECRET):
+        raise HTTPException(401, "The wipe needs the reset secret as well as "
+                                 "the admin token.")
     if confirm.strip() != "WIPE":
         raise HTTPException(400, "Refusing to wipe. Send confirm=WIPE to proceed. "
                                  "This cannot be undone and there is no backup.")
