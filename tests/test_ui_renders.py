@@ -71,6 +71,23 @@ SAMPLE = {
     "uploads": [{"when": "2026-01-03T10:00:00+00:00", "kind": "ADGROUPS",
                  "file": "x.csv", "rows": 2, "detail": "day 2026-01-03"}],
     "has_sales": True, "has_attribution": True, "any_data": True,
+    "role": "internal",
+    "months": [{"month": "2026-01", "revenue": 21235.19, "source": "manual",
+                "note": "<img src=x onerror=alert(1)>", "updated": "2026-02-01T10:00:00+00:00"}],
+    "agencies": [{"slug": "scalex", "name": "<svg onload=alert(2)>ScaleX",
+                  "active": True, "token": "tok-aaaaaaaaaaaaaaaaaaaaaaaa",
+                  "created": "2026-01-01T00:00:00+00:00"},
+                 {"slug": "agency-b", "name": "Agency B", "active": True,
+                  "token": "tok-bbbbbbbbbbbbbbbbbbbbbbbb", "created": ""}],
+    "agency_totals": {"scalex": {"slug": "scalex", "adgroups": 2, "clicks": 100,
+                                 "purchases": 5, "sales": 250.0},
+                      "": {"slug": "", "adgroups": 1, "clicks": 3,
+                           "purchases": 0, "sales": 0.0}},
+    "credits": {"2026-01": {"scalex": 1500.0}},
+    "published": {"scalex": {"when": "2026-02-01T10:00:00+00:00",
+                             "months": ["2026-01"], "ok": True, "detail": "ok"}},
+    "agency_base_url": "https://agency.example.com",
+    "can_publish": True,
 }
 
 HARNESS = r"""
@@ -119,12 +136,30 @@ __SCRIPT__
 DATA = SAMPLE_DATA;
 RANGE = {start:DATA.range.start, end:DATA.range.end};
 const problems = [];
-for (const v of ["inc","att"]) {
+for (const v of ["inc","att","mgmt"]) {
   try { VIEW = v; render(); } catch (e) { problems.push(v + ": " + e.message); }
 }
 for (const fn of ["drawFresh","drawRanger","drawCoverage","drawAlerts","drawUpload"]) {
   try { eval(fn)(); } catch (e) { problems.push(fn + ": " + e.message); }
 }
+
+// A panel that silently draws nothing would pass a "did not throw" test, so
+// assert the Manage tab actually produced content and escaped what it drew.
+VIEW = "mgmt"; render();
+const mgmt = document.querySelector("#p-mgmt");
+if (!mgmt.children.length) problems.push("mgmt: rendered nothing");
+function textOf(n){
+  if (n == null) return "";
+  if (typeof n === "string") return n;
+  return (n._text || "") + (n.children || []).map(textOf).join("");
+}
+const drawn = textOf(mgmt);
+if (!/ScaleX/.test(drawn)) problems.push("mgmt: agency name missing");
+if (!/21,?235/.test(drawn)) problems.push("mgmt: monthly revenue missing");
+// The hostile strings must appear as TEXT, never as live markup.
+if (mgmt._html) problems.push("mgmt: wrote innerHTML");
+if (!/<svg onload=alert\(2\)>/.test(drawn))
+  problems.push("mgmt: agency name was not rendered as text");
 
 if (problems.length) { console.error("RENDER ERRORS:\n" + problems.join("\n")); process.exit(1); }
 console.log("OK");

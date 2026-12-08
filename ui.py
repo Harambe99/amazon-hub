@@ -20,8 +20,9 @@ def landing() -> str:
     return _LANDING
 
 
-def page(token: str, admin: bool) -> str:
-    return (_HTML
+def page(token: str, admin: bool, role: str = "internal") -> str:
+    src = _AGENCY_HTML if role == "agency" else _HTML
+    return (src
             .replace("__TOKEN_ATTR__", html.escape(token or "", quote=True))
             .replace("__ADMIN_ATTR__", "1" if admin else "0"))
 
@@ -230,6 +231,7 @@ details.up .body{padding:0 16px 16px}
     <div class=seg role=tablist id=tabs>
       <button role=tab data-v=inc aria-selected=true aria-controls=p-inc id=t-inc>Incremental</button>
       <button role=tab data-v=att aria-selected=false aria-controls=p-att id=t-att>Attribution</button>
+      <button role=tab data-v=mgmt aria-selected=false aria-controls=p-mgmt id=t-mgmt hidden>Manage</button>
     </div>
     <div class=sp></div>
     <span class="chip chip--void" id=fresh><b></b>loading</span>
@@ -242,6 +244,7 @@ details.up .body{padding:0 16px 16px}
   <div id=uphost></div>
   <section id=p-inc role=tabpanel aria-labelledby=t-inc></section>
   <section id=p-att role=tabpanel aria-labelledby=t-att hidden></section>
+  <section id=p-mgmt role=tabpanel aria-labelledby=t-mgmt hidden></section>
 </main>
 
 <script>
@@ -308,11 +311,244 @@ function render(){
   $("#role").textContent = IS_ADMIN ? "admin" : "read-only";
   drawFresh(); drawRanger(); drawAlerts();
   if (IS_ADMIN) drawUpload();
+  $("#t-mgmt").hidden = !IS_ADMIN;
+  if (!IS_ADMIN && VIEW === "mgmt") VIEW = "inc";
   document.querySelectorAll("#tabs button").forEach(b =>
     b.setAttribute("aria-selected", String(b.dataset.v === VIEW)));
   $("#p-inc").hidden = VIEW !== "inc";
   $("#p-att").hidden = VIEW !== "att";
+  $("#p-mgmt").hidden = VIEW !== "mgmt";
+  $("#uphost").hidden = VIEW === "mgmt";
   viewInc($("#p-inc")); viewAtt($("#p-att"));
+  if (IS_ADMIN) viewMgmt($("#p-mgmt"));
+}
+
+/* The upload panel is built once; its agency list has to follow the data. */
+function syncAgencyPicker(){
+  const sel = $("#f-agency"); if (!sel) return;
+  const keep = sel.value;
+  sel.replaceChildren();
+  const ags = DATA.agencies || [];
+  if (!ags.length) {
+    const o = el("option", {value:""}, "— add an agency first —");
+    o.disabled = true; add(sel, o); sel.value = ""; return;
+  }
+  ags.forEach(a => add(sel, el("option", {value:a.slug}, a.name)));
+  sel.value = ags.some(a => a.slug === keep) ? keep : ags[0].slug;
+}
+
+/* ---------- Manage: monthly revenue, agencies, credit, publish ---------- */
+
+const thisMonth = () => new Date().toISOString().slice(0,7);
+const monthLabel = s => {
+  if (!/^\d{4}-\d{2}$/.test(s)) return s;
+  return new Date(s + "-01T00:00:00Z")
+    .toLocaleDateString("en-GB", {month:"short", year:"numeric", timeZone:"UTC"});
+};
+
+async function post(path, fields, btn){
+  if (BUSY) return null;
+  BUSY = true; if (btn) btn.disabled = true;
+  const fd = new FormData();
+  fd.append("admin", TOKEN);
+  for (const k in fields) if (fields[k] != null) fd.append(k, fields[k]);
+  let out;
+  try {
+    const r = await fetch(path, {method:"POST", body:fd});
+    out = await r.json().catch(() => ({detail:r.status + " " + r.statusText}));
+    if (!r.ok) out = {error: out.detail || ("HTTP " + r.status)};
+  } catch (e) { out = {error: String(e)}; }
+  BUSY = false; if (btn) btn.disabled = false;
+  return out;
+}
+
+function say(host, text, kind){
+  const n = el("div", {class:"alert alert--" + (kind || "info")}, text);
+  host.replaceChildren(n);
+}
+
+function viewMgmt(root){
+  root.replaceChildren();
+  const msg = el("div"); add(root, msg);
+
+  /* ---- monthly revenue ---- */
+  add(root, el("h2", null, "Monthly revenue"));
+  const rp = el("div", {class:"panel"});
+  const intro = el("p", {class:"sub"},
+    "Type the month's revenue. A manual month overrides any daily rows for that "
+    + "month, and a part-month date range is pro-rated from it.");
+  intro.style.marginTop = "0";
+  add(rp, intro);
+
+  const rform = el("div");
+  rform.style.cssText = "display:flex;gap:var(--s3);align-items:flex-end;flex-wrap:wrap;margin:var(--s3) 0";
+  const mwrap = el("div"); add(mwrap, el("label", {for:"rv-m"}, "Month"));
+  const mi = el("input", {type:"month", id:"rv-m", value:thisMonth()}); add(mwrap, mi);
+  const vwrap = el("div"); add(vwrap, el("label", {for:"rv-v"}, "Revenue"));
+  const vi = el("input", {type:"number", id:"rv-v", step:"0.01", min:"0",
+                          placeholder:"21235.19", inputmode:"decimal"});
+  vi.style.width = "150px"; add(vwrap, vi);
+  const nwrap = el("div"); add(nwrap, el("label", {for:"rv-n"}, "Note (optional)"));
+  const ni = el("input", {type:"text", id:"rv-n", placeholder:"settlement basis"});
+  ni.style.width = "200px"; add(nwrap, ni);
+  const rsave = el("button", {class:"btn btn--go"}, "Save month");
+  rsave.onclick = async () => {
+    if (!vi.value.trim()) return say(msg, "Enter a revenue figure first.", "warn");
+    const o = await post("/api/month", {month: mi.value, revenue: vi.value,
+                                        note: ni.value}, rsave);
+    if (o.error) return say(msg, o.error, "err");
+    say(msg, o.detail, "info"); vi.value = ""; ni.value = ""; load();
+  };
+  add(rform, mwrap, vwrap, nwrap, rsave);
+  add(rp, rform);
+
+  const months = DATA.months || [];
+  if (months.length) {
+    const t = el("table", {class:"tbl"});
+    const hh = el("tr");
+    ["Month","Revenue","Source","Note","Updated",""].forEach(h => add(hh, el("th", null, h)));
+    add(t, add(el("thead"), hh));
+    const tb = el("tbody");
+    months.forEach(mo => {
+      const tr = el("tr");
+      add(tr, el("td", null, monthLabel(mo.month)),
+          el("td", {class:"num"}, m(mo.revenue)),
+          el("td", null, mo.source || "manual"),
+          el("td", null, mo.note || "—"),
+          el("td", null, (mo.updated || "").slice(0,10)));
+      const td = el("td");
+      const del = el("button", {class:"btn btn--danger"}, "Clear");
+      del.onclick = async () => {
+        const o = await post("/api/month", {month: mo.month, clear:"1"}, del);
+        if (o.error) return say(msg, o.error, "err");
+        say(msg, o.detail, "info"); load();
+      };
+      add(td, del); add(tr, td); add(tb, tr);
+    });
+    add(t, tb);
+    const w = el("div", {class:"wrap"}); add(w, t); add(rp, w);
+  }
+  add(root, rp);
+
+  /* ---- agencies ---- */
+  add(root, el("h2", null, "Agencies"));
+  const ap = el("div", {class:"panel"});
+  const aintro = el("p", {class:"sub"},
+    "Each agency gets its own link into the agency site. They see only their own "
+    + "tracking links and the credit you set — never revenue, the baseline, or "
+    + "each other.");
+  aintro.style.marginTop = "0"; add(ap, aintro);
+
+  const aform = el("div");
+  aform.style.cssText = "display:flex;gap:var(--s3);align-items:flex-end;flex-wrap:wrap;margin:var(--s3) 0";
+  const anw = el("div"); add(anw, el("label", {for:"ag-n"}, "Agency name"));
+  const an = el("input", {type:"text", id:"ag-n", placeholder:"ScaleX"}); add(anw, an);
+  const aadd = el("button", {class:"btn btn--go"}, "Add agency");
+  aadd.onclick = async () => {
+    if (!an.value.trim()) return say(msg, "Give the agency a name.", "warn");
+    const o = await post("/api/agency", {name: an.value}, aadd);
+    if (o.error) return say(msg, o.error, "err");
+    say(msg, o.detail, "info"); an.value = ""; load();
+  };
+  add(aform, anw, aadd); add(ap, aform);
+
+  const ags = DATA.agencies || [];
+  const base = DATA.agency_base_url || "";
+  if (!ags.length) {
+    add(ap, el("p", {class:"sub"}, "No agencies yet. Add one before uploading "
+                                   + "an attribution export."));
+  } else {
+    const t = el("table", {class:"tbl"});
+    const hh = el("tr");
+    ["Agency","Their link","Attributed in range","Credit this month",""]
+      .forEach(h => add(hh, el("th", null, h)));
+    add(t, add(el("thead"), hh));
+    const tb = el("tbody");
+    const curM = mi.value || thisMonth();
+    const tots = DATA.agency_totals || {};
+    ags.forEach(a => {
+      const tr = el("tr");
+      const c1 = el("td");
+      add(c1, el("div", null, a.name));
+      const sl = el("div", null, a.slug);
+      sl.style.cssText = "font-weight:400;font-size:var(--t-xs);color:var(--ink-3)";
+      add(c1, sl); add(tr, c1);
+
+      const c2 = el("td");
+      if (base && a.token) {
+        const url = base + "/hub?token=" + encodeURIComponent(a.token);
+        const cp = el("button", {class:"btn", type:"button"}, "Copy link");
+        cp.onclick = async () => {
+          try { await navigator.clipboard.writeText(url); cp.textContent = "Copied"; }
+          catch (e) { cp.textContent = "Press ⌘C"; window.prompt("Agency link", url); }
+          setTimeout(() => { cp.textContent = "Copy link"; }, 1600);
+        };
+        add(c2, cp);
+      } else {
+        add(c2, el("span", {class:"sub"}, base ? "no token" : "set AGENCY_BASE_URL"));
+      }
+      add(tr, c2);
+
+      const mine = tots[a.slug] || {sales:0, clicks:0};
+      add(tr, el("td", {class:"num"}, m(mine.sales)));
+
+      const c4 = el("td");
+      const cin = el("input", {type:"number", step:"0.01", placeholder:"0.00",
+                               inputmode:"decimal"});
+      cin.style.width = "110px";
+      const have = (DATA.credits || {})[curM] || {};
+      if (have[a.slug] != null) cin.value = have[a.slug];
+      add(c4, cin); add(tr, c4);
+
+      const c5 = el("td");
+      const sv = el("button", {class:"btn"}, "Save");
+      sv.onclick = async () => {
+        const o = await post("/api/credit", {month: curM, agency: a.slug,
+                                             amount: cin.value}, sv);
+        if (o.error) return say(msg, o.error, "err");
+        say(msg, o.detail, "info"); load();
+      };
+      const pb = el("button", {class:"btn btn--go"}, "Publish");
+      pb.style.marginLeft = "6px";
+      if (!DATA.can_publish) { pb.disabled = true;
+        pb.title = "Set AGENCY_BASE_URL and PUBLISH_SECRET to publish."; }
+      pb.onclick = async () => {
+        const o = await post("/api/publish", {agency: a.slug, month: curM}, pb);
+        if (o.error) return say(msg, o.error, "err");
+        say(msg, o.detail, "info"); load();
+      };
+      add(c5, sv, pb);
+      const last = (DATA.published || {})[a.slug];
+      if (last) {
+        const ls = el("div", null,
+          (last.ok ? "published " : "FAILED ") + (last.when || "").slice(0,10)
+          + " · " + (last.months || []).join(", "));
+        ls.style.cssText = "font-size:var(--t-xs);margin-top:3px;color:"
+          + (last.ok ? "var(--ink-3)" : "var(--neg)");
+        add(c5, ls);
+      }
+      add(tr, c5); add(tb, tr);
+    });
+    add(t, tb);
+    const w = el("div", {class:"wrap"}); add(w, t); add(ap, w);
+    const hint = el("p", {class:"sub"});
+    hint.style.marginTop = "var(--s3)";
+    hint.textContent = "Credit and Publish act on the month selected above. "
+      + "Publishing sends that agency only their own rows and their credit.";
+    add(ap, hint);
+  }
+  add(root, ap);
+
+  /* ---- unassigned rows ---- */
+  const un = (DATA.agency_totals || {})[""];
+  if (un && un.adgroups) {
+    const up = el("div", {class:"alert alert--warn"});
+    add(up, el("b", null, un.adgroups + " ad group(s) are not assigned to an agency."),
+        el("div", null, "They were uploaded before agencies existed. They count in "
+                        + "your totals but will not publish to anyone. Reassign them "
+                        + "on the Attribution tab."));
+    add(root, up);
+  }
 }
 
 function drawFresh(){
@@ -565,6 +801,24 @@ function viewAtt(root){
       add(c0, el("b", null, row.adgroup));
       if (row.publisher) add(c0, el("div", {class:"muted", style:"font-size:11.5px"},
                                     row.publisher));
+      const owner = (DATA.agencies || []).find(a => a.slug === row.agency);
+      if (IS_ADMIN && (DATA.agencies || []).length) {
+        const pick = el("select");
+        pick.style.cssText = "margin-top:4px;font-size:11.5px;padding:3px 5px";
+        add(pick, el("option", {value:""}, "— unassigned —"));
+        (DATA.agencies || []).forEach(a =>
+          add(pick, el("option", {value:a.slug}, a.name)));
+        pick.value = row.agency || "";
+        pick.onchange = async () => {
+          const o = await post("/api/reassign",
+                               {key: row.key || row.adgroup, agency: pick.value});
+          if (o && o.error) { alert(o.error); return; }
+          load();
+        };
+        add(c0, pick);
+      } else if (owner) {
+        add(c0, el("div", {class:"muted", style:"font-size:11.5px"}, owner.name));
+      }
       add(tr, c0);
       const c1 = el("td", {"data-k":"Product"});
       if (row.asin && /^https?:\/\//i.test(row.dest_url || "")){
@@ -673,8 +927,15 @@ function drawUpload(){
   wSt.hidden = wEn.hidden = true;
   scope.onchange = () => { const rng = scope.value === "range";
     wDay.hidden = rng; wSt.hidden = wEn.hidden = !rng; };
-  add(row, wrapf("f-file","File",f), wrapf("f-scope","Window",scope), wDay, wSt, wEn, go);
+  const ag = el("select", {id:"f-agency"});
+  const wAg = wrapf("f-agency","Agency",ag);
+  add(row, wrapf("f-file","File",f), wAg, wrapf("f-scope","Window",scope),
+      wDay, wSt, wEn, go);
   add(b, row);
+  add(b, el("p", {class:"sub"},
+    "Attribution rows are stamped with the agency at upload. That stamp is what "
+    + "keeps one agency from ever being shown another's links, so pick carefully — "
+    + "a wrong stamp needs reassigning on the Attribution tab."));
   const out = el("div", {style:"margin-top:10px", role:"status"}); add(b, out);
 
   go.onclick = async () => {
@@ -683,6 +944,7 @@ function drawUpload(){
     go.disabled = true; out.replaceChildren(el("span", {class:"chip"}, "uploading…"));
     const fd = new FormData();
     fd.append("admin", TOKEN); fd.append("file", f.files[0]);
+    fd.append("agency", ag.value || "");
     if (scope.value === "range") { fd.append("start", st.value); fd.append("end", en.value); }
     else fd.append("day", dy.value);
     try{
@@ -745,6 +1007,7 @@ function drawUpload(){
 }
 
 function refreshLog(){
+  syncAgencyPicker();
   const host = $("#uplog"); if (!host) return;
   host.replaceChildren();
   if (!DATA.uploads.length) return;
@@ -785,3 +1048,389 @@ window.addEventListener("beforeprint", () =>
   document.querySelectorAll("details").forEach(d => d.open = true));
 load();
 </script>"""
+
+
+_AGENCY_HTML = r"""<!doctype html><html lang=en><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Attribution Report</title>
+<style>
+:root{
+  color-scheme:light;
+  --bg:#F3EADA; --surface:#FFFDF8; --surface-2:#FAF3E4;
+  --ink:#2C150D; --ink-2:#53372A; --ink-3:#7D6652;
+  --line:#E3D6BE; --line-2:#CBB894;
+  --mango:#F98403; --mango-ink:#8A4A00; --mango-tint:#FFEBD2;
+  --pos:#1E641C; --pos-tint:#E6EFE1;
+  --neg:#A3302B; --neg-tint:#F8E5E2;
+  --warn:#8A5A00; --warn-tint:#FBF0D4;
+  --hatch-est:repeating-linear-gradient(135deg,#CBB894 0 3px,#E0D2B8 3px 7px);
+  --hatch-void:repeating-linear-gradient(45deg,#E3D6BE 0 2px,transparent 2px 6px);
+  --f-ui:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --f-num:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+  --t-cap:10px; --t-xs:11.5px; --t-sm:13px; --t-md:14px;
+  --t-n1:16px; --t-n2:20px; --t-n3:26px; --t-n4:32px; --t-n5:clamp(32px,7vw,48px);
+  --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px; --s6:32px; --s7:40px;
+  --r:6px; --r-s:3px;
+}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font:var(--t-md)/1.45 var(--f-ui);margin:0}
+.num{font-family:var(--f-num);font-variant-numeric:tabular-nums}
+:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+h2{font:650 var(--t-cap)/1 var(--f-ui);letter-spacing:.09em;text-transform:uppercase;
+   color:var(--ink-3);margin:var(--s5) 0 var(--s2)}
+
+.bar{position:sticky;top:0;z-index:40;background:var(--surface);
+ border-bottom:1px solid var(--line);box-shadow:0 8px 16px -14px rgba(44,21,13,.55)}
+.bar__r1{display:flex;align-items:center;gap:var(--s3);min-height:46px;
+ padding:4px var(--s4);max-width:1320px;margin:0 auto;flex-wrap:wrap}
+.bar__r2{display:flex;align-items:flex-end;gap:var(--s3);padding:6px var(--s4);
+ max-width:1320px;margin:0 auto;border-top:1px solid var(--line);flex-wrap:wrap}
+.sp{flex:1}
+.mark{display:flex;align-items:center;gap:7px;font-weight:700;font-size:15px}
+.mark i{width:9px;height:9px;border-radius:50%;background:var(--mango);flex:none}
+.seg{display:flex;background:var(--surface-2);border:1px solid var(--line);
+ border-radius:var(--r-s);padding:2px}
+.seg button{font:650 var(--t-sm)/1 var(--f-ui);padding:7px 14px;border:0;
+ border-radius:2px;background:none;color:var(--ink-3);cursor:pointer}
+.seg button[aria-selected=true]{background:var(--ink);color:#FFFAF0}
+main{max-width:1320px;margin:0 auto;padding:var(--s4) var(--s4) var(--s7)}
+
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:var(--t-cap);
+ letter-spacing:.09em;text-transform:uppercase;font-weight:650;padding:3px 7px;
+ border-radius:var(--r-s);background:var(--surface-2);color:var(--ink-3);
+ border:1px solid var(--line);white-space:nowrap}
+.chip b{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.chip--ok{background:var(--pos-tint);color:var(--pos);border-color:#C4D8BB}
+.chip--warn{background:var(--warn-tint);color:var(--warn);border-color:#E7D4A4}
+.chip--neg{background:var(--neg-tint);color:var(--neg);border-color:#EBC6C1}
+.chip--void{background:none;border-style:dashed;border-color:var(--line-2)}
+
+label{display:block;font-size:var(--t-cap);letter-spacing:.09em;
+ text-transform:uppercase;color:var(--ink-3);font-weight:650;margin-bottom:3px}
+input,select{font:var(--t-sm)/1 var(--f-ui);padding:7px 9px;border:1px solid var(--line);
+ border-radius:var(--r-s);background:var(--surface);color:var(--ink)}
+input[type=date],input[type=number],input[type=text]{font-size:16px;padding:5px 8px}
+.btn{font:650 var(--t-sm)/1 var(--f-ui);padding:8px 13px;border:1px solid var(--line);
+ border-radius:var(--r-s);background:var(--surface);color:var(--ink);cursor:pointer}
+.btn--go{background:var(--ink);color:#FFFAF0;border-color:var(--ink)}
+.btn--danger{color:var(--neg);border-color:#EBC6C1}
+.btn:disabled{opacity:.45;cursor:default}
+.presets{display:flex;gap:5px;flex-wrap:wrap}
+.presets button{font:650 var(--t-xs)/1 var(--f-ui);padding:6px 10px;border-radius:999px;
+ border:1px solid var(--line);background:var(--surface-2);color:var(--ink-3);cursor:pointer}
+.presets button[aria-pressed=true]{background:var(--ink);color:#FFFAF0;border-color:var(--ink)}
+
+.cov{display:flex;flex-direction:column;gap:2px}
+.cov__row{display:flex;align-items:center;gap:6px;height:15px}
+.cov__k{font-size:var(--t-cap);letter-spacing:.09em;text-transform:uppercase;
+ color:var(--ink-3);width:30px;text-align:right}
+.cov__cells{display:flex;gap:1px}
+.cov__cells button{width:5px;height:11px;border:0;padding:0;border-radius:1px;
+ background:var(--mango);cursor:pointer}
+.cov__cells .zero{background:var(--ink-3)}
+.cov__cells .off{background:var(--hatch-void);box-shadow:inset 0 0 0 1px var(--line)}
+.cov__n{font-size:var(--t-xs);color:var(--ink-3)}
+
+.alert{border:1px solid var(--line);border-left:3px solid var(--ink-3);
+ border-radius:var(--r);padding:11px 14px;margin:0 0 var(--s3);font-size:var(--t-sm);
+ max-width:70ch;background:var(--surface)}
+.alert b{display:block;margin-bottom:2px}
+.alert--err{background:var(--neg-tint);border-color:#EBC6C1;border-left-color:var(--neg);color:#6E201C}
+.alert--warn{background:var(--warn-tint);border-color:#E7D4A4;border-left-color:var(--warn);color:#6B4600}
+.alert--info{background:var(--mango-tint);border-color:#F2D4AC;border-left-color:var(--mango);color:#6B3A00}
+
+.sheet{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,.9fr);
+ gap:var(--s4);align-items:start}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);
+ padding:var(--s4)}
+.panel--key{border-top:2px solid var(--mango)}
+.panel--key.is-neg{border-top-color:var(--neg)}
+.panel--key.is-blocked{border-top-color:var(--warn)}
+.hero{font:650 var(--t-n5)/1.02 var(--f-num);letter-spacing:-.02em;
+ font-variant-numeric:tabular-nums;margin:var(--s1) 0;min-height:1.02em}
+.hero.neg{color:var(--neg)}
+.hero.void{color:var(--ink-3)}
+.sub{font-size:var(--t-sm);color:var(--ink-2)}
+
+.recpt{width:100%;border-collapse:collapse;font-size:var(--t-sm);margin-top:var(--s3)}
+.recpt td{padding:6px 0;border-bottom:1px solid var(--line)}
+.recpt td:last-child{text-align:right;font-family:var(--f-num);
+ font-variant-numeric:tabular-nums}
+.recpt tr.res td{border-bottom:3px double var(--ink);font-weight:700;
+ font-size:var(--t-n1);padding-top:9px}
+.recpt tr.sub td{border-bottom:0;padding-top:0;font-size:var(--t-xs);color:var(--ink-3)}
+.est{background:var(--hatch-est);padding:0 4px;border-radius:2px}
+
+.figures{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+ gap:1px;background:var(--line);border:1px solid var(--line);border-radius:var(--r);
+ overflow:hidden}
+.fig{background:var(--surface);padding:var(--s3) var(--s4)}
+.fig__k{font-size:var(--t-cap);letter-spacing:.09em;text-transform:uppercase;
+ color:var(--ink-3);font-weight:650}
+.fig__v{font:650 var(--t-n2)/1.1 var(--f-num);font-variant-numeric:tabular-nums;
+ margin-top:3px}
+.fig__n{font-size:var(--t-xs);color:var(--ink-3);margin-top:2px}
+
+.fun{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);
+ border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
+.fun__s{background:var(--surface);padding:var(--s3) var(--s4);position:relative}
+.fun__bar{height:4px;border-radius:2px;background:var(--ink);margin-bottom:var(--s2)}
+.fun__s:last-child .fun__bar{background:var(--mango)}
+.fun__v{font:650 var(--t-n4)/1 var(--f-num);font-variant-numeric:tabular-nums}
+.fun__k{font-size:var(--t-cap);letter-spacing:.09em;text-transform:uppercase;
+ color:var(--ink-3);font-weight:650;margin-top:4px}
+.fun__r{font-size:var(--t-xs);color:var(--ink-3);margin-top:2px}
+
+.wrap{overflow-x:auto;background:var(--surface);border:1px solid var(--line);
+ border-radius:var(--r)}
+table.grid{border-collapse:collapse;width:100%;font-size:var(--t-sm)}
+.grid th,.grid td{padding:8px 11px;text-align:right;white-space:nowrap;
+ border-bottom:1px solid var(--line)}
+.grid th{background:var(--surface-2);font-size:var(--t-cap);letter-spacing:.09em;
+ text-transform:uppercase;color:var(--ink-3);font-weight:650;position:sticky;top:0}
+.grid th:first-child,.grid td:first-child{text-align:left}
+.grid td.n{font-family:var(--f-num);font-variant-numeric:tabular-nums}
+.grid tbody tr:last-child td{border-bottom:0}
+.grid tr.tot td{font-weight:700;background:var(--surface-2);
+ border-top:3px double var(--ink)}
+.bar2{height:7px;border-radius:3px;background:var(--surface-2);min-width:60px;
+ overflow:hidden;display:block}
+.bar2 i{display:block;height:100%;background:var(--mango)}
+.tick{display:inline-block;width:2px;height:11px;background:var(--ink-3)}
+.muted{color:var(--ink-3)}
+a{color:var(--mango-ink)}
+
+.empty{background:var(--surface);border:1px dashed var(--line-2);border-radius:var(--r);
+ padding:var(--s6);text-align:center;color:var(--ink-2);max-width:62ch;margin:0 auto}
+.empty h3{margin:0 0 var(--s2);font-size:var(--t-n1)}
+
+details.up{background:var(--surface);border:1px solid var(--line);
+ border-left:3px solid var(--mango);border-radius:var(--r);margin-bottom:var(--s4)}
+details.up>summary{cursor:pointer;padding:12px 16px;font-weight:700;font-size:var(--t-md)}
+details.up .body{padding:0 16px 16px}
+.row{display:flex;gap:var(--s3);align-items:flex-end;flex-wrap:wrap}
+
+@media (max-width:980px){ .sheet{grid-template-columns:1fr} .fun{grid-template-columns:repeat(2,1fr)} }
+@media (max-width:720px){
+  .grid thead{display:none}
+  .grid tr{display:block;border-bottom:1px solid var(--line);padding:var(--s2) 0}
+  .grid td{display:flex;justify-content:space-between;border:0;padding:3px var(--s3);
+   white-space:normal;text-align:right}
+  .grid td::before{content:attr(data-k);font-size:var(--t-cap);letter-spacing:.09em;
+   text-transform:uppercase;color:var(--ink-3);font-weight:650;text-align:left;
+   margin-right:var(--s3)}
+  .grid th{position:static}
+}
+@media print{
+  .bar,.up,.presets,.btn{display:none!important}
+  body{background:#fff} .panel,.wrap,.figures{break-inside:avoid}
+  [hidden]{display:revert!important}
+}
+.hero{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);
+ padding:var(--s5);margin-bottom:var(--s4)}
+.hero h1{font:700 var(--t-n2)/1.2 var(--f-ui);margin:0 0 4px}
+.hero p{margin:0;color:var(--ink-3);font-size:var(--t-sm)}
+.big{font:700 var(--t-n5)/1 var(--f-num);font-variant-numeric:tabular-nums;
+ letter-spacing:-.02em;margin:var(--s3) 0 2px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+ gap:1px;background:var(--line);border:1px solid var(--line);
+ border-radius:var(--r);overflow:hidden;margin-bottom:var(--s4)}
+.kpi{background:var(--surface);padding:var(--s4)}
+.kpi b{display:block;font:700 var(--t-n3)/1 var(--f-num);
+ font-variant-numeric:tabular-nums;margin-bottom:3px}
+.kpi span{font-size:var(--t-cap);letter-spacing:.09em;text-transform:uppercase;
+ color:var(--ink-3);font-weight:650}
+.kpi em{display:block;font-style:normal;font-size:var(--t-xs);color:var(--ink-3);
+ margin-top:3px}
+table{width:100%;border-collapse:collapse;background:var(--surface);
+ border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
+th{font:650 var(--t-cap)/1 var(--f-ui);letter-spacing:.09em;text-transform:uppercase;
+ color:var(--ink-3);text-align:right;padding:9px 10px;border-bottom:1px solid var(--line);
+ background:var(--surface-2);white-space:nowrap}
+th:first-child{text-align:left}
+td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:right;
+ font-family:var(--f-num);font-variant-numeric:tabular-nums;font-size:var(--t-sm)}
+td:first-child{text-align:left;font-family:var(--f-ui);font-weight:600}
+tr:last-child td{border-bottom:0}
+tfoot td{font-weight:700;border-top:2px solid var(--ink);background:var(--surface-2)}
+.note{background:var(--warn-tint);border:1px solid #E7D4A4;border-radius:var(--r);
+ padding:var(--s3) var(--s4);margin-bottom:var(--s4);font-size:var(--t-sm);
+ color:var(--warn)}
+.note b{display:block;margin-bottom:2px}
+.wrap{overflow-x:auto}
+@media print{.bar{position:static}.btn,select{display:none}}
+</style>
+<body data-token="__TOKEN_ATTR__" data-admin="0">
+<header class=bar>
+  <div class=bar__r1>
+    <span class=mark><i></i><span id=brand>Attribution Report</span></span>
+    <div class=sp></div>
+    <label for=msel style="margin:0 6px 0 0">Month</label>
+    <select id=msel></select>
+    <span class=chip id=stamp></span>
+  </div>
+</header>
+<main id=root></main>
+
+<script>
+"use strict";
+const TOKEN = document.body.dataset.token || "";
+let DATA = null, MONTH = "";
+
+const $ = s => document.querySelector(s);
+function el(tag, attrs, text){
+  const n = document.createElement(tag);
+  if (attrs) for (const k in attrs) { if (attrs[k] != null) n.setAttribute(k, attrs[k]); }
+  if (text != null) n.textContent = String(text);   /* never innerHTML */
+  return n;
+}
+function add(parent, ...kids){ kids.forEach(k => k != null && parent.append(k)); return parent; }
+
+const m = n => (n == null || n === "" || !isFinite(n)) ? "\u2014"
+  : (n < 0 ? "\u2212" : "") + "$" + Math.abs(Number(n)).toLocaleString("en-US",
+      {minimumFractionDigits:2, maximumFractionDigits:2});
+const i0 = n => (n == null || !isFinite(n)) ? "\u2014" : Number(n).toLocaleString("en-US");
+const pc = n => (n == null || !isFinite(n)) ? "\u2014" : (n*100).toFixed(1) + "%";
+const monthName = s => {
+  if (!/^\d{4}-\d{2}$/.test(s)) return s;
+  const d = new Date(s + "-01T00:00:00Z");
+  return d.toLocaleDateString("en-GB", {month:"long", year:"numeric", timeZone:"UTC"});
+};
+
+async function load(){
+  let r;
+  try { r = await fetch("/api/data?token=" + encodeURIComponent(TOKEN),
+                        {headers:{"Accept":"application/json"}}); }
+  catch (e) { return fail("Could not reach the server.", String(e)); }
+  if (!r.ok) {
+    let msg = r.status + " " + r.statusText;
+    try { const j = await r.json(); if (j && j.detail) msg = j.detail; } catch (e) {}
+    return fail(r.status === 401 ? "That link is not valid." : "Could not load.", msg);
+  }
+  DATA = await r.json();
+  const sel = $("#msel");
+  sel.replaceChildren();
+  (DATA.months || []).forEach(mo => add(sel, el("option", {value:mo}, monthName(mo))));
+  MONTH = DATA.months && DATA.months.length ? DATA.months[0] : "";
+  sel.value = MONTH;
+  sel.onchange = () => { MONTH = sel.value; render(); };
+  if (DATA.agency && DATA.agency.name) {
+    $("#brand").textContent = DATA.agency.name;
+    document.title = DATA.agency.name + " \u2014 Attribution";
+  }
+  render();
+}
+
+function fail(title, detail){
+  const root = $("#root"); root.replaceChildren();
+  const b = el("div", {class:"note"});
+  add(b, el("b", null, title), el("div", null, detail));
+  add(root, b);
+}
+
+function period(){
+  if (!DATA || !DATA.periods) return null;
+  return DATA.periods.find(p => p.month === MONTH) || null;
+}
+
+function render(){
+  const root = $("#root"); root.replaceChildren();
+  if (!DATA || !DATA.any_data) {
+    const b = el("div", {class:"note"});
+    add(b, el("b", null, "Nothing published yet."),
+           el("div", null, "Your report will appear here once the brand publishes a month."));
+    return add(root, b);
+  }
+  const p = period();
+  if (!p) return fail("That month is not available.", "Pick another month.");
+
+  $("#stamp").textContent = p.published_at
+    ? "published " + p.published_at.slice(0,10) : "";
+
+  const hero = el("div", {class:"hero"});
+  add(hero, el("h1", null, monthName(p.month)));
+  if (p.credited_incremental == null) {
+    add(hero, el("p", null,
+      "Attributed performance for your tracking links. Incremental credit for this "
+      + "month has not been finalised."));
+  } else {
+    add(hero, el("p", null, "Incremental revenue credited to you this month"));
+    const big = el("div", {class:"big"}, m(p.credited_incremental));
+    big.style.color = p.credited_incremental < 0 ? "var(--neg)" : "var(--ink)";
+    add(hero, big);
+    add(hero, el("p", null, "Agreed with the brand for " + monthName(p.month) + "."));
+  }
+  add(root, hero);
+
+  const t = p.totals || {};
+  const kp = el("div", {class:"kpis"});
+  const card = (label, value, sub) => {
+    const c = el("div", {class:"kpi"});
+    add(c, el("b", null, value), el("span", null, label));
+    if (sub) add(c, el("em", null, sub));
+    return c;
+  };
+  add(kp,
+    card("Clicks", i0(t.clicks)),
+    card("Detail page views", i0(t.dpv), t.clicks ? pc(t.dpv/t.clicks) + " of clicks" : null),
+    card("Purchases", i0(t.purchases), t.clicks ? pc(t.purchases/t.clicks) + " of clicks" : null),
+    card("Attributed sales", m(t.sales),
+         t.purchases ? "AOV " + m(t.sales/t.purchases) : null));
+  add(root, kp);
+
+  if (!p.rows || !p.rows.length) {
+    const b = el("div", {class:"note"});
+    add(b, el("b", null, "No traffic recorded for this month."),
+           el("div", null, "Your tags are live. Nothing has been driven through them yet."));
+    return add(root, b);
+  }
+
+  add(root, el("h2", null, "By tracking link"));
+  const wrap = el("div", {class:"wrap"});
+  const tbl = el("table");
+  const thead = el("thead"), tr = el("tr");
+  ["Ad group","Product","Clicks","DPV","Add to cart","Purchases","CVR","Sales","AOV","$/click"]
+    .forEach(h => add(tr, el("th", null, h)));
+  add(thead, tr); add(tbl, thead);
+  const tb = el("tbody");
+  p.rows.forEach(r => {
+    const row = el("tr");
+    const first = el("td");
+    add(first, el("div", null, r.adgroup));
+    if (r.publisher) {
+      const sub = el("div", null, r.publisher);
+      sub.style.cssText = "font-weight:400;font-size:var(--t-xs);color:var(--ink-3)";
+      add(first, sub);
+    }
+    add(row, first, el("td", null, r.asin || "\u2014"),
+        el("td", null, i0(r.clicks)), el("td", null, i0(r.dpv)),
+        el("td", null, i0(r.atc)), el("td", null, i0(r.purchases)),
+        el("td", null, r.clicks ? pc(r.purchases/r.clicks) : "\u2014"),
+        el("td", null, m(r.sales)),
+        el("td", null, r.purchases ? m(r.sales/r.purchases) : "\u2014"),
+        el("td", null, r.clicks ? m(r.sales/r.clicks) : "\u2014"));
+    add(tb, row);
+  });
+  add(tbl, tb);
+  const tf = el("tfoot"), ftr = el("tr");
+  add(ftr, el("td", null, "TOTAL"), el("td", null, ""),
+      el("td", null, i0(t.clicks)), el("td", null, i0(t.dpv)),
+      el("td", null, i0(t.atc)), el("td", null, i0(t.purchases)),
+      el("td", null, t.clicks ? pc(t.purchases/t.clicks) : "\u2014"),
+      el("td", null, m(t.sales)),
+      el("td", null, t.purchases ? m(t.sales/t.purchases) : "\u2014"),
+      el("td", null, t.clicks ? m(t.sales/t.clicks) : "\u2014"));
+  add(tf, ftr); add(tbl, tf);
+  add(wrap, tbl); add(root, wrap);
+
+  const foot = el("p");
+  foot.style.cssText = "color:var(--ink-3);font-size:var(--t-xs);margin-top:var(--s4)";
+  foot.textContent = "Figures cover " + (p.days_with_data || 0)
+    + " day(s) of recorded attribution in " + monthName(p.month)
+    + ". Published by the brand; this report is read-only.";
+  add(root, foot);
+}
+
+load();
+</script>
+"""

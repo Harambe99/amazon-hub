@@ -28,6 +28,15 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 STORE_PATH = Path(os.getenv("DATA_STORE_PATH", "/tmp/nb-amazon-hub.json"))
 
+# "internal" runs the full hub. "agency" runs a read-only box that holds nothing
+# but the snapshots the internal hub published to it. Same code, two services,
+# two disks — an agency reading its own box cannot reach internal numbers
+# because they were never written there.
+ROLE = os.getenv("HUB_ROLE", "internal").strip().lower()
+if ROLE not in ("internal", "agency"):
+    raise RuntimeError(f"HUB_ROLE must be 'internal' or 'agency', got {ROLE!r}")
+IS_AGENCY = ROLE == "agency"
+
 # First-run defaults come from the environment so no commercial figure is ever
 # committed to the repository.
 DEFAULT_BASELINE = float(os.getenv("DEFAULT_BASELINE_MONTHLY", "0"))
@@ -51,9 +60,22 @@ EMPTY: Dict[str, Any] = {
     "daily": {},       # ISO date -> [adgroup rows]        SUMMABLE
     "snapshots": {},   # key -> {start,end,label,rows}     NOT summable
     "sales": {},       # ISO date -> total revenue
+    "months": {},      # "YYYY-MM" -> {revenue, source, note, updated}
+    "agencies": {},    # slug -> {name, token, active, created}
+    "credits": {},     # "YYYY-MM" -> {slug: amount}   set by hand each month
+    "published": {},   # slug -> {when, months:[...], ok, detail}
     "settings": {},    # filled from env on first load
     "uploads": [],     # what was ingested, when
     "audit": [],       # every mutation that changes a number
+}
+
+# An agency-role box holds only what was published to it. It never contains the
+# internal store's revenue, baseline, other agencies, or their tracking links.
+EMPTY_AGENCY: Dict[str, Any] = {
+    "agency": {},      # {slug, name}
+    "periods": {},     # "YYYY-MM" -> published snapshot for this one agency
+    "settings": {},
+    "audit": [],
 }
 
 
@@ -73,7 +95,7 @@ def _quarantine(reason: str) -> Path:
 
 def load() -> Dict[str, Any]:
     if not STORE_PATH.exists():
-        d = json.loads(json.dumps(EMPTY))
+        d = json.loads(json.dumps(EMPTY_AGENCY if IS_AGENCY else EMPTY))
     else:
         try:
             raw = STORE_PATH.read_text(encoding="utf-8")
@@ -98,11 +120,16 @@ def load() -> Dict[str, Any]:
                 raise StoreUnreadable(
                     f"The data store at {STORE_PATH} is valid JSON but not an "
                     f"object. A copy was kept at {dest}.")
-    for k, v in EMPTY.items():
+    schema = EMPTY_AGENCY if ROLE == "agency" else EMPTY
+    for k, v in schema.items():
         if not isinstance(d.get(k), type(v)):
             d[k] = json.loads(json.dumps(v))
-    d["settings"].setdefault("baseline_monthly", DEFAULT_BASELINE)
-    d["settings"].setdefault("commission_pct", DEFAULT_COMMISSION)
+    if not IS_AGENCY:
+        # An agency box has no baseline and no commission rate. Seeding them
+        # from the environment would write commercial terms onto a disk the
+        # agency's own reports are served from.
+        d["settings"].setdefault("baseline_monthly", DEFAULT_BASELINE)
+        d["settings"].setdefault("commission_pct", DEFAULT_COMMISSION)
     return d
 
 
@@ -155,12 +182,24 @@ def upsert_tags(rows: List[Dict[str, Any]]) -> int:
         return len(rows)
 
 
-def put_daily(day: str, rows: List[Dict[str, Any]]) -> Tuple[int, bool]:
-    """Replaces the day. Amazon restates recent days, so the newest file wins."""
+def put_daily(day: str, rows: List[Dict[str, Any]],
+              agency: Optional[str] = None) -> Tuple[int, bool]:
+    """
+    Replaces the day FOR ONE AGENCY. Amazon restates recent days so the newest
+    file wins, but several agencies report the same day and a whole-day replace
+    would delete whichever one uploaded first — silently, and only noticed when
+    their published report came back empty.
+    """
     with _LOCK:
         d = load()
-        existed = day in d["daily"]
-        d["daily"][day] = rows
+        prior = d["daily"].get(day, [])
+        if agency is None:
+            existed = bool(prior)
+            d["daily"][day] = rows
+        else:
+            kept = [r for r in prior if (r.get("agency") or "") != agency]
+            existed = len(kept) != len(prior)
+            d["daily"][day] = kept + rows
         save(d)
         return len(rows), existed
 
@@ -234,6 +273,186 @@ def delete_snapshot(key: str) -> bool:
         return False
 
 
+# ------------------------------------------------- monthly revenue (manual)
+
+def month_of(day: str) -> str:
+    return day[:7]
+
+
+def set_month_revenue(month: str, revenue: Optional[float], note: str = "") -> None:
+    """revenue=None clears the manual figure and falls back to daily sales."""
+    with _LOCK:
+        d = load()
+        before = d["months"].get(month)
+        if revenue is None:
+            d["months"].pop(month, None)
+        else:
+            d["months"][month] = {"revenue": round(float(revenue), 2),
+                                  "source": "manual", "note": note,
+                                  "updated": _now()}
+        save(d)
+        audit("month_revenue", month, before, d["months"].get(month))
+
+
+def revenue_for_range(d: Dict[str, Any], start: str, end: str
+                      ) -> Tuple[float, List[str], List[str], str]:
+    """
+    Revenue for a range, preferring a manual monthly figure over daily rows.
+
+    A manual month is pro-rated by how much of that month the range covers, so
+    a part-month range never claims the whole month's revenue. Returns
+    (total, months_used_manually, days_used_from_daily, basis).
+    """
+    a, b = _d(start), _d(end)
+    if not a or not b or b < a:
+        return 0.0, [], [], "none"
+    total, manual, daily_days = 0.0, [], []
+    seen_months = set()
+    for day in iter_days(start, end):
+        m = month_of(day)
+        if m in d["months"]:
+            if m not in seen_months:
+                seen_months.add(m)
+                manual.append(m)
+            continue
+        if day in d["sales"]:
+            total += float(d["sales"][day])
+            daily_days.append(day)
+    for m in manual:
+        rec = d["months"][m]
+        in_month = sum(1 for day in iter_days(start, end) if month_of(day) == m)
+        total += float(rec["revenue"]) * (in_month / days_in_month(m))
+    basis = ("mixed" if manual and daily_days else
+             "manual" if manual else "daily" if daily_days else "none")
+    return round(total, 2), manual, daily_days, basis
+
+
+def days_in_month(month: str) -> int:
+    y, m = int(month[:4]), int(month[5:7])
+    nxt = date(y + (m == 12), 1 if m == 12 else m + 1, 1)
+    return (nxt - date(y, m, 1)).days
+
+
+# ---------------------------------------------------------------- agencies
+
+def _slug(name: str) -> str:
+    s = "".join(c.lower() if c.isalnum() else "-" for c in name).strip("-")
+    while "--" in s:
+        s = s.replace("--", "-")
+    return s[:40] or "agency"
+
+
+def put_agency(name: str, token: str, slug: str = "", active: bool = True) -> str:
+    with _LOCK:
+        d = load()
+        sl = slug or _slug(name)
+        before = d["agencies"].get(sl)
+        d["agencies"][sl] = {"slug": sl, "name": name.strip(), "token": token,
+                             "active": bool(active),
+                             "created": (before or {}).get("created") or _now()}
+        save(d)
+        audit("agency_put", sl, _redact(before), _redact(d["agencies"][sl]))
+        return sl
+
+
+def _redact(a: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Agency tokens never reach the audit log."""
+    if not a:
+        return a
+    return {k: ("<set>" if k == "token" and v else v) for k, v in a.items()}
+
+
+def delete_agency(slug: str) -> bool:
+    with _LOCK:
+        d = load()
+        if slug not in d["agencies"]:
+            return False
+        del d["agencies"][slug]
+        for m in d["credits"]:
+            d["credits"][m].pop(slug, None)
+        d["published"].pop(slug, None)
+        save(d)
+        audit("agency_delete", slug)
+        return True
+
+
+def agency_by_token(d: Dict[str, Any], token: str) -> Optional[Dict[str, Any]]:
+    """Constant-time-ish compare over every agency so a hit is not timeable."""
+    import hmac
+    found = None
+    for a in d["agencies"].values():
+        if a.get("active") and a.get("token") and hmac.compare_digest(
+                str(a["token"]).encode(), token.encode()):
+            found = a
+    return found
+
+
+def set_credit(month: str, slug: str, amount: Optional[float]) -> None:
+    with _LOCK:
+        d = load()
+        bucket = d["credits"].setdefault(month, {})
+        before = bucket.get(slug)
+        if amount is None:
+            bucket.pop(slug, None)
+        else:
+            bucket[slug] = round(float(amount), 2)
+        if not bucket:
+            d["credits"].pop(month, None)
+        save(d)
+        audit("credit", f"{month}/{slug}", before, amount)
+
+
+def tag_rows(rows: List[Dict[str, Any]], slug: str) -> List[Dict[str, Any]]:
+    """Stamp every row from one upload with the agency it belongs to."""
+    for r in rows:
+        r["agency"] = slug
+    return rows
+
+
+def reassign_adgroup(key: str, slug: str) -> int:
+    """Move one ad group to a different agency across every day already stored."""
+    with _LOCK:
+        d = load()
+        n = 0
+        for rows in d["daily"].values():
+            for r in rows:
+                if (r.get("key") or r.get("adgroup")) == key:
+                    r["agency"] = slug
+                    n += 1
+        for snap in d["snapshots"].values():
+            for r in snap.get("rows", []):
+                if (r.get("key") or r.get("adgroup")) == key:
+                    r["agency"] = slug
+                    n += 1
+        save(d)
+        audit("reassign", f"{key} -> {slug}", None, n)
+        return n
+
+
+def record_publish(slug: str, months: List[str], ok: bool, detail: str) -> None:
+    with _LOCK:
+        d = load()
+        d["published"][slug] = {"when": _now(), "months": months,
+                                "ok": bool(ok), "detail": detail}
+        save(d)
+
+
+# ------------------------------------------------- agency-role box only
+
+def put_period(month: str, payload: Dict[str, Any]) -> None:
+    with _LOCK:
+        d = load()
+        d["periods"][month] = payload
+        save(d)
+
+
+def set_agency_identity(slug: str, name: str) -> None:
+    with _LOCK:
+        d = load()
+        d["agency"] = {"slug": slug, "name": name}
+        save(d)
+
+
 # ---------------------------------------------------------------- reads
 
 def _d(s: str) -> Optional[date]:
@@ -245,6 +464,11 @@ def _d(s: str) -> Optional[date]:
 
 def date_bounds(d: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
     keys = sorted(k for k in (list(d["sales"]) + list(d["daily"])) if _d(k))
+    months = sorted(d.get("months", {}))
+    if months:
+        lo = months[0] + "-01"
+        hi = f"{months[-1]}-{days_in_month(months[-1]):02d}"
+        keys = sorted(keys + [lo, hi])
     return (keys[0], keys[-1]) if keys else (None, None)
 
 
@@ -272,26 +496,54 @@ def sales_in_range(d: Dict[str, Any], start: str, end: str) -> List[Dict[str, An
             for day in iter_days(start, end) if day in d["sales"]]
 
 
-def adgroups_in_range(d: Dict[str, Any], start: str, end: str
+def adgroups_in_range(d: Dict[str, Any], start: str, end: str,
+                      agency: Optional[str] = None
                       ) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Sums the DAILY buckets only. Snapshots are never included."""
+    """
+    Sums the DAILY buckets only. Snapshots are never included.
+
+    agency=<slug> filters to one agency's rows. That filter is applied here, at
+    the data layer, so a scoped caller can never be handed another agency's
+    numbers by a mistake further up.
+    """
     agg: Dict[str, Dict[str, Any]] = {}
     covered: List[str] = []
     for day in iter_days(start, end):
         rows = d["daily"].get(day)
         if not rows:
             continue
-        covered.append(day)
+        hit = False
         for r in rows:
+            own = r.get("agency") or ""
+            if agency is not None and own != agency:
+                continue
+            hit = True
             k = r.get("key") or r["adgroup"]
             a = agg.setdefault(k, {
                 "adgroup": r["adgroup"], "campaign": r.get("campaign", ""),
                 "key": k, "channel": r.get("channel", ""),
-                "publisher": r.get("publisher", ""),
+                "publisher": r.get("publisher", ""), "agency": own,
                 "clicks": 0, "dpv": 0, "atc": 0, "purchases": 0,
                 "sales": 0.0, "brb": 0.0})
             for f in ("clicks", "dpv", "atc", "purchases"):
                 a[f] += r.get(f, 0)
             for f in ("sales", "brb"):
                 a[f] = round(a[f] + r.get(f, 0.0), 2)
+        if hit:
+            covered.append(day)
     return list(agg.values()), covered
+
+
+def agency_totals(d: Dict[str, Any], start: str, end: str) -> Dict[str, Dict[str, Any]]:
+    """Per-agency attributed totals for the range, for the allocation table."""
+    out: Dict[str, Dict[str, Any]] = {}
+    rows, _ = adgroups_in_range(d, start, end)
+    for r in rows:
+        slug = r.get("agency") or ""
+        a = out.setdefault(slug, {"slug": slug, "adgroups": 0, "clicks": 0,
+                                  "purchases": 0, "sales": 0.0})
+        a["adgroups"] += 1
+        a["clicks"] += r.get("clicks", 0)
+        a["purchases"] += r.get("purchases", 0)
+        a["sales"] = round(a["sales"] + r.get("sales", 0.0), 2)
+    return out

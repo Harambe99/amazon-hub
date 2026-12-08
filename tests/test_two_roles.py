@@ -1,0 +1,259 @@
+"""
+The internal/agency split. These tests exist because the whole point of two
+services is that an agency cannot reach internal numbers — if that stops being
+true the product is worse than useless, it is a breach of trust with a client.
+
+Each test reloads store and app under a chosen HUB_ROLE, because the role is
+read once at import.
+"""
+import importlib
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+
+def boot(role, store_path, **env):
+    os.environ["HUB_ROLE"] = role
+    os.environ["DATA_STORE_PATH"] = str(store_path)
+    os.environ.setdefault("ADMIN_TOKEN", "adm-" + "0" * 24)
+    os.environ.setdefault("AGENCY_TOKEN", "view-" + "0" * 24)
+    for k, v in env.items():
+        os.environ[k] = v
+    import store
+    importlib.reload(store)
+    import parse
+    importlib.reload(parse)
+    import ui
+    importlib.reload(ui)
+    import app
+    importlib.reload(app)
+    return store, app
+
+
+@pytest.fixture(autouse=True)
+def _clean_env():
+    keep = {k: os.environ.get(k) for k in
+            ("HUB_ROLE", "DATA_STORE_PATH", "DEFAULT_BASELINE_MONTHLY",
+             "DEFAULT_COMMISSION_PCT")}
+    yield
+    for k, v in keep.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def test_agency_box_never_seeds_baseline_or_commission(tmp_path):
+    """
+    Seeding DEFAULT_BASELINE on an agency box would write the brand's
+    commercial terms onto the disk the agency's own report is served from.
+    """
+    store, _ = boot("agency", tmp_path / "ag.json",
+                    DEFAULT_BASELINE_MONTHLY="4300",
+                    DEFAULT_COMMISSION_PCT="0.25")
+    d = store.load()
+    assert "baseline_monthly" not in d["settings"]
+    assert "commission_pct" not in d["settings"]
+    assert sorted(d) == ["agency", "audit", "periods", "settings"]
+
+
+def test_internal_box_does_seed_them(tmp_path):
+    store, _ = boot("internal", tmp_path / "int.json",
+                    DEFAULT_BASELINE_MONTHLY="4300",
+                    DEFAULT_COMMISSION_PCT="0.25")
+    d = store.load()
+    assert d["settings"]["baseline_monthly"] == 4300
+    assert d["settings"]["commission_pct"] == 0.25
+
+
+def test_mutating_routes_are_absent_on_an_agency_box(tmp_path):
+    """Not merely forbidden — 404, so a leaked internal admin token is inert."""
+    from fastapi.testclient import TestClient
+    _, app = boot("agency", tmp_path / "ag.json")
+    c = TestClient(app.app)
+    adm = os.environ["ADMIN_TOKEN"]
+    for path, data in [("/api/month", {"admin": adm, "month": "2026-11",
+                                       "revenue": "1"}),
+                       ("/api/agency", {"admin": adm, "name": "X"}),
+                       ("/api/credit", {"admin": adm, "month": "2026-11",
+                                        "agency": "x", "amount": "1"}),
+                       ("/api/publish", {"admin": adm, "agency": "x",
+                                         "month": "2026-11"}),
+                       ("/api/settings", {"admin": adm, "baseline_monthly": "1"}),
+                       ("/api/delete", {"admin": adm, "day": "2026-11-01"})]:
+        assert c.post(path, data=data).status_code == 404, path
+    assert c.get("/admin", params={"admin": adm}).status_code == 404
+
+
+def test_day_upload_replaces_only_that_agency(tmp_path):
+    """
+    Two agencies report the same day. A whole-day replace used to delete
+    whichever uploaded first, and the loss only showed when their published
+    report came back empty.
+    """
+    store, _ = boot("internal", tmp_path / "int.json")
+    a = [{"adgroup": "scaleX1", "key": "scaleX1", "clicks": 10, "sales": 100.0}]
+    b = [{"adgroup": "betaLink", "key": "betaLink", "clicks": 5, "sales": 50.0}]
+    store.tag_rows(a, "scalex")
+    store.tag_rows(b, "agency-b")
+    store.put_daily("2026-11-15", a, agency="scalex")
+    store.put_daily("2026-11-15", b, agency="agency-b")
+    held = store.load()["daily"]["2026-11-15"]
+    assert {r["adgroup"] for r in held} == {"scaleX1", "betaLink"}
+
+    a2 = [{"adgroup": "scaleX1", "key": "scaleX1", "clicks": 99, "sales": 999.0}]
+    store.tag_rows(a2, "scalex")
+    _, existed = store.put_daily("2026-11-15", a2, agency="scalex")
+    assert existed is True
+    held = store.load()["daily"]["2026-11-15"]
+    assert {r["adgroup"] for r in held} == {"scaleX1", "betaLink"}
+    assert [r for r in held if r["adgroup"] == "scaleX1"][0]["clicks"] == 99
+    assert [r for r in held if r["adgroup"] == "betaLink"][0]["clicks"] == 5
+
+
+def test_adgroups_in_range_filters_by_agency_at_the_data_layer(tmp_path):
+    store, _ = boot("internal", tmp_path / "int.json")
+    rows = [{"adgroup": "scaleX1", "key": "scaleX1", "clicks": 10, "sales": 100.0,
+             "agency": "scalex"},
+            {"adgroup": "betaLink", "key": "betaLink", "clicks": 5, "sales": 50.0,
+             "agency": "agency-b"}]
+    store.put_daily("2026-11-15", rows)
+    d = store.load()
+    mine, _ = store.adgroups_in_range(d, "2026-11-01", "2026-11-30", agency="scalex")
+    assert [r["adgroup"] for r in mine] == ["scaleX1"]
+    theirs, _ = store.adgroups_in_range(d, "2026-11-01", "2026-11-30",
+                                        agency="agency-b")
+    assert [r["adgroup"] for r in theirs] == ["betaLink"]
+    both, _ = store.adgroups_in_range(d, "2026-11-01", "2026-11-30")
+    assert len(both) == 2
+
+
+def test_manual_month_is_pro_rated_not_claimed_whole(tmp_path):
+    """A 10-day slice of a manual month must not report the whole month."""
+    store, _ = boot("internal", tmp_path / "int.json")
+    store.set_month_revenue("2026-11", 3000.0)
+    d = store.load()
+    full, months, days, basis = store.revenue_for_range(d, "2026-11-01", "2026-11-30")
+    assert full == 3000.0 and months == ["2026-11"] and basis == "manual"
+    part, _, _, _ = store.revenue_for_range(d, "2026-11-01", "2026-11-10")
+    assert part == 1000.0
+
+
+def test_manual_month_overrides_daily_rows_rather_than_adding(tmp_path):
+    store, _ = boot("internal", tmp_path / "int.json")
+    store.put_sales([{"date": "2026-11-01", "sales": 500.0},
+                     {"date": "2026-11-02", "sales": 500.0}])
+    d = store.load()
+    before, _, _, basis = store.revenue_for_range(d, "2026-11-01", "2026-11-02")
+    assert before == 1000.0 and basis == "daily"
+    store.set_month_revenue("2026-11", 3000.0)
+    d = store.load()
+    after, _, _, basis = store.revenue_for_range(d, "2026-11-01", "2026-11-02")
+    assert basis == "manual"
+    assert after == pytest.approx(3000.0 * 2 / 30)      # not 1000 + anything
+
+
+def test_publish_payload_carries_nothing_but_the_allow_list(tmp_path, monkeypatch):
+    """
+    The agency box is only as private as the payload. Assert on the exact set
+    of keys, so adding a field to the internal store cannot quietly ship it.
+    """
+    from fastapi.testclient import TestClient
+    store, app = boot("internal", tmp_path / "int.json",
+                      AGENCY_BASE_URL="http://agency.invalid",
+                      PUBLISH_SECRET="pub-" + "0" * 24,
+                      DEFAULT_BASELINE_MONTHLY="4300")
+    adm = os.environ["ADMIN_TOKEN"]
+    c = TestClient(app.app)
+    slug = c.post("/api/agency", data={"admin": adm, "name": "ScaleX"}).json()["slug"]
+    rows = [{"adgroup": "scaleX1", "key": "scaleX1", "clicks": 10, "dpv": 4,
+             "atc": 2, "purchases": 1, "sales": 100.0, "brb": 5.0,
+             "agency": slug},
+            {"adgroup": "betaLink", "key": "betaLink", "clicks": 7, "dpv": 3,
+             "atc": 1, "purchases": 1, "sales": 70.0, "brb": 0.0,
+             "agency": "someone-else"}]
+    store.put_daily("2026-11-15", rows)
+    store.set_month_revenue("2026-11", 21235.19)
+    c.post("/api/credit", data={"admin": adm, "month": "2026-11",
+                                "agency": slug, "amount": "1500"})
+
+    sent = {}
+
+    class FakeResp:
+        status = 200
+
+        def read(self, n=0):
+            return b'{"ok":true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=0):
+        sent["url"] = req.full_url
+        sent["body"] = json.loads(req.data.decode())
+        return FakeResp()
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    r = c.post("/api/publish", data={"admin": adm, "agency": slug,
+                                     "month": "2026-11"})
+    assert r.status_code == 200, r.text
+
+    body = sent["body"]
+    assert set(body) == {"agency", "month", "credited_incremental", "rows",
+                         "totals", "days_with_data", "published_at"}
+    blob = json.dumps(body)
+    assert "21235" not in blob          # revenue stays home
+    assert "4300" not in blob           # so does the baseline
+    assert "betaLink" not in blob       # and so does the other agency
+    assert "someone-else" not in blob
+    assert [x["adgroup"] for x in body["rows"]] == ["scaleX1"]
+    assert body["credited_incremental"] == 1500.0
+
+
+def test_agency_token_is_not_accepted_by_the_internal_box(tmp_path):
+    from fastapi.testclient import TestClient
+    _, app = boot("internal", tmp_path / "int.json")
+    adm = os.environ["ADMIN_TOKEN"]
+    c = TestClient(app.app)
+    tok = c.post("/api/agency", data={"admin": adm, "name": "ScaleX"}).json()["token"]
+    assert c.get("/hub", params={"token": tok}).status_code == 401
+    assert c.get("/api/data", params={"token": tok}).status_code == 401
+
+
+def test_receive_refuses_a_slice_for_a_different_agency(tmp_path):
+    """One box, one agency. A misdirected publish must not overwrite it."""
+    from fastapi.testclient import TestClient
+    store, app = boot("agency", tmp_path / "ag.json",
+                      PUBLISH_SECRET="pub-" + "0" * 24)
+    c = TestClient(app.app)
+    h = {"X-Publish-Secret": os.environ["PUBLISH_SECRET"]}
+    ok = c.post("/api/receive", headers=h, json={
+        "agency": {"slug": "scalex", "name": "ScaleX"}, "month": "2026-11",
+        "rows": [], "totals": {}, "credited_incremental": 10})
+    assert ok.status_code == 200
+    bad = c.post("/api/receive", headers=h, json={
+        "agency": {"slug": "agency-b", "name": "B"}, "month": "2026-11",
+        "rows": [], "totals": {}})
+    assert bad.status_code == 409
+    assert store.load()["agency"]["slug"] == "scalex"
+
+
+def test_receive_requires_the_publish_secret(tmp_path):
+    from fastapi.testclient import TestClient
+    _, app = boot("agency", tmp_path / "ag.json",
+                  PUBLISH_SECRET="pub-" + "0" * 24)
+    c = TestClient(app.app)
+    body = {"agency": {"slug": "scalex"}, "month": "2026-11"}
+    assert c.post("/api/receive", json=body).status_code == 401
+    assert c.post("/api/receive", headers={"X-Publish-Secret": "wrong"},
+                  json=body).status_code == 401

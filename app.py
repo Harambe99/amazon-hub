@@ -1,16 +1,24 @@
 """
 Amazon Hub — upload-driven reporting for Amazon Seller Central.
 
-Two views, both date-ranged:
-  1. INCREMENTAL REVENUE   revenue in range less a configured baseline
-  2. ATTRIBUTION           per-ad-group funnel from Amazon Attribution
+ONE CODEBASE, TWO SERVICES. HUB_ROLE picks which:
 
-The service holds NO Amazon credentials and makes NO outbound calls. Exports are
-uploaded by hand. An upload-only service cannot damage a Seller Central account.
+  internal   the full hub. Manual monthly revenue, attribution uploads tagged
+             per agency, hand-set incremental credit per agency per month, and
+             a publish action that pushes one agency's slice outward.
+
+  agency     a read-only box that holds NOTHING but the slices published to it.
+             No revenue, no baseline, no other agency's links — those are not
+             withheld by a permission check, they were never written to its
+             disk. An agency poking at its own box has nothing to find.
+
+That separation is the point. A role flag inside one service would put every
+agency's numbers one bug away from each other.
 
 Access:
-  ADMIN_TOKEN   upload and settings   /admin?admin=...
-  AGENCY_TOKEN  read only             /hub?token=...
+  internal   ADMIN_TOKEN  /admin?admin=...      AGENCY_TOKEN  /hub?token=...
+  agency     per-agency token                   /hub?token=...
+  publish    PUBLISH_SECRET, internal -> agency, POST /api/receive
 
 These numbers settle an agency invoice, so the service refuses rather than
 guesses: an unreadable amount, an unreadable date, or an unset baseline all
@@ -34,11 +42,16 @@ import ui
 
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 AGENCY_TOKEN = os.getenv("AGENCY_TOKEN", "")
+PUBLISH_SECRET = os.getenv("PUBLISH_SECRET", "")
+AGENCY_BASE_URL = os.getenv("AGENCY_BASE_URL", "").rstrip("/")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
 MAX_RANGE_DAYS = 1100
 MIN_DATE, MAX_DATE = date(2015, 1, 1), date(2100, 1, 1)
 
-app = FastAPI(title="Amazon Hub")
+ROLE = store.ROLE
+IS_AGENCY = store.IS_AGENCY
+
+app = FastAPI(title="Amazon Hub" + (" — Agency" if IS_AGENCY else ""))
 log = logging.getLogger("hub")
 
 _SECRET_QS = re.compile(r"((?:admin|token)=)[^&\s]+")
@@ -92,18 +105,55 @@ def _require(token: Optional[str], expected: str, what: str) -> None:
         raise HTTPException(401, f"{what} token required")
 
 
+def internal_only() -> None:
+    """
+    Every mutating route is barred on an agency box, whatever token is shown.
+    The route simply does not exist there, so a leaked admin token from the
+    internal service is useless against it.
+    """
+    if IS_AGENCY:
+        raise HTTPException(404, "Not found")
+
+
 def require_admin(t: Optional[str]) -> None:
+    internal_only()
     _require(t, ADMIN_TOKEN, "admin")
 
 
 def is_admin(t: Optional[str]) -> bool:
+    if IS_AGENCY:
+        return False
     return bool(ADMIN_TOKEN and t and _eq(t, ADMIN_TOKEN))
+
+
+def require_publisher(secret: Optional[str]) -> None:
+    if not PUBLISH_SECRET:
+        raise HTTPException(503, "This box accepts no publishes: PUBLISH_SECRET "
+                                 "is not configured.")
+    _require(secret, PUBLISH_SECRET, "publish")
 
 
 def require_view(t: Optional[str]) -> None:
     if is_admin(t):
         return
+    if IS_AGENCY:
+        resolve_agency(t)
+        return
     _require(t, AGENCY_TOKEN, "agency")
+
+
+def resolve_agency(t: Optional[str]) -> Dict[str, Any]:
+    """On an agency box the token names which agency is asking. One box may
+    hold several agencies only if you deploy it that way; by default it holds
+    one. Either way the token decides, and nothing wider is reachable."""
+    if not t:
+        raise HTTPException(401, "agency token required")
+    d = store.load()
+    own = d.get("agency") or {}
+    tok = (d.get("settings") or {}).get("agency_token") or AGENCY_TOKEN
+    if tok and _eq(t, tok):
+        return {"slug": own.get("slug", ""), "name": own.get("name", "")}
+    raise HTTPException(401, "agency token required")
 
 
 # ---------------------------------------------------------------- helpers
@@ -137,8 +187,14 @@ def _today() -> str:
 @app.post("/api/upload")
 async def upload(admin: str = Form(...), file: UploadFile = File(...),
                  day: str = Form(""), start: str = Form(""), end: str = Form(""),
-                 label: str = Form("")):
+                 label: str = Form(""), agency: str = Form("")):
     require_admin(admin)
+    agency = (agency or "").strip()
+    if agency:
+        known = store.load()["agencies"]
+        if agency not in known:
+            raise HTTPException(400, f"Unknown agency {agency!r}. Add it first "
+                                     f"on the Agencies panel.")
     raw_bytes = await file.read()
     if len(raw_bytes) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, f"Upload too large. The limit is "
@@ -175,19 +231,26 @@ async def upload(admin: str = Form(...), file: UploadFile = File(...),
             if not parsed:
                 raise HTTPException(400, "Recognised as an ad-group export but it "
                                          "has no rows.")
+            if not agency:
+                raise HTTPException(400, "Pick which agency this export belongs to. "
+                                         "Rows are stamped at upload so one agency "
+                                         "can never be shown another's links.")
+            store.tag_rows(parsed, agency)
             if day:
                 d = _iso(day, "day")
                 if d > _today():
                     raise HTTPException(400, f"{d} is in the future.")
-                n, existed = store.put_daily(d, parsed)
+                n, existed = store.put_daily(d, parsed, agency=agency)
                 store.log_upload(kind, file.filename, n, f"day {d}")
                 store.audit("upload-daily", f"{file.filename} -> {d}",
                             after={"rows": n, "replaced": existed})
                 return {"ok": True, "kind": kind, "rows": n, "scope": "daily",
                         "day": d, "replaced": existed,
-                        "detail": (f"{n} ad groups stored for {d}."
-                                   + (" This replaced the day already held."
-                                      if existed else ""))}
+                        "detail": (f"{n} ad groups stored for {d} under "
+                                   f"{agency}."
+                                   + (f" This replaced {agency}'s earlier rows "
+                                      f"for that day; other agencies were left "
+                                      f"alone." if existed else ""))}
             if start and end:
                 a, b = _iso(start, "start"), _iso(end, "end")
                 if b < a:
@@ -222,6 +285,226 @@ async def upload(admin: str = Form(...), file: UploadFile = File(...),
         f"Could not recognise {file.filename!r}. Expected an Attribution Tags "
         f"export, an Attribution ad-group export, or a sales export with a date "
         f"column and an amount column.")
+
+
+# ------------------------------------------------- monthly revenue (manual)
+
+_MONTH = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def _month(s: str) -> str:
+    s = (s or "").strip()
+    if not _MONTH.match(s):
+        raise HTTPException(400, f"month must be YYYY-MM, got {s!r}")
+    if not (2015 <= int(s[:4]) <= 2100):
+        raise HTTPException(400, f"{s} is outside 2015..2100. Check the year.")
+    return s
+
+
+@app.post("/api/month")
+async def month_revenue(admin: str = Form(...), month: str = Form(...),
+                        revenue: str = Form(""), note: str = Form(""),
+                        clear: str = Form("")):
+    """Type a month's revenue by hand. Overrides any daily rows for that month."""
+    require_admin(admin)
+    m = _month(month)
+    if clear.strip() in ("1", "true", "yes"):
+        store.set_month_revenue(m, None)
+        return {"ok": True, "month": m, "cleared": True,
+                "detail": f"{m} cleared. It will fall back to daily revenue rows."}
+    if not str(revenue).strip():
+        raise HTTPException(400, "Enter a revenue figure, or tick clear.")
+    v = _num(revenue, "revenue")
+    if v < 0:
+        raise HTTPException(400, "Revenue cannot be negative.")
+    store.set_month_revenue(m, v, note.strip()[:200])
+    return {"ok": True, "month": m, "revenue": v,
+            "detail": f"{m} set to {v:,.2f}. This overrides daily rows for {m}."}
+
+
+# ---------------------------------------------------------------- agencies
+
+@app.post("/api/agency")
+async def agency_put(admin: str = Form(...), name: str = Form(...),
+                     token: str = Form(""), slug: str = Form(""),
+                     active: str = Form("1"), delete: str = Form("")):
+    require_admin(admin)
+    if delete.strip() in ("1", "true", "yes"):
+        sl = (slug or "").strip()
+        if not sl:
+            raise HTTPException(400, "Which agency? Pass its slug.")
+        if not store.delete_agency(sl):
+            raise HTTPException(404, f"No agency {sl!r}.")
+        return {"ok": True, "deleted": sl,
+                "detail": f"{sl} removed. Its uploaded rows stay, still stamped "
+                          f"with the old slug — reassign them if you need to."}
+    nm = (name or "").strip()
+    if not nm:
+        raise HTTPException(400, "An agency needs a name.")
+    tok = (token or "").strip()
+    if tok and len(tok) < 20:
+        raise HTTPException(400, "An agency token must be at least 20 characters. "
+                                 "Leave it blank to have one generated.")
+    if not tok:
+        import secrets
+        tok = secrets.token_urlsafe(32)
+    sl = store.put_agency(nm, tok, (slug or "").strip(),
+                          active.strip() not in ("0", "false", "no"))
+    return {"ok": True, "slug": sl, "name": nm, "token": tok,
+            "detail": f"{nm} saved. Give them this token — it is shown once here "
+                      f"but is stored, so you can read it back on this panel."}
+
+
+@app.post("/api/reassign")
+async def reassign(admin: str = Form(...), key: str = Form(...),
+                   agency: str = Form(...)):
+    require_admin(admin)
+    sl = agency.strip()
+    if sl and sl not in store.load()["agencies"]:
+        raise HTTPException(400, f"Unknown agency {sl!r}.")
+    n = store.reassign_adgroup(key.strip(), sl)
+    return {"ok": True, "moved": n,
+            "detail": f"{key} reassigned to {sl or 'unassigned'} across {n} row(s)."}
+
+
+@app.post("/api/credit")
+async def credit(admin: str = Form(...), month: str = Form(...),
+                 agency: str = Form(...), amount: str = Form(""),
+                 clear: str = Form("")):
+    """You decide each agency's share of incremental by hand, every month."""
+    require_admin(admin)
+    m = _month(month)
+    sl = agency.strip()
+    if sl not in store.load()["agencies"]:
+        raise HTTPException(400, f"Unknown agency {sl!r}.")
+    if clear.strip() in ("1", "true", "yes"):
+        store.set_credit(m, sl, None)
+        return {"ok": True, "detail": f"{sl} credit cleared for {m}."}
+    if not str(amount).strip():
+        raise HTTPException(400, "Enter an amount, or tick clear.")
+    v = _num(amount, "amount")
+    store.set_credit(m, sl, v)
+    return {"ok": True, "month": m, "agency": sl, "amount": v,
+            "detail": f"{sl} credited {v:,.2f} for {m}. Publish to show them."}
+
+
+# ---------------------------------------------------------------- publish
+
+@app.post("/api/publish")
+async def publish(admin: str = Form(...), agency: str = Form(...),
+                  month: str = Form(...)):
+    """
+    Push ONE agency's slice of ONE month to the agency box.
+
+    What crosses the wire is only that agency's own ad-group rows and the
+    credit you set by hand. Revenue, baseline, commission and every other
+    agency stay here.
+    """
+    require_admin(admin)
+    m = _month(month)
+    sl = agency.strip()
+    d = store.load()
+    ag = d["agencies"].get(sl)
+    if not ag:
+        raise HTTPException(400, f"Unknown agency {sl!r}.")
+    if not AGENCY_BASE_URL:
+        raise HTTPException(503, "AGENCY_BASE_URL is not set, so there is nowhere "
+                                 "to publish to.")
+    if not PUBLISH_SECRET:
+        raise HTTPException(503, "PUBLISH_SECRET is not set.")
+
+    a = f"{m}-01"
+    b = f"{m}-{store.days_in_month(m):02d}"
+    rows_raw, covered = store.adgroups_in_range(d, a, b, agency=sl)
+    tags = {t["adgroup"]: t for t in d["tags"]}
+    rows = []
+    for r in rows_raw:
+        t = tags.get(r["adgroup"], {})
+        rows.append({**parse.funnel(r), "asin": t.get("asin", ""),
+                     "tag_id": t.get("tag_id", "")})
+    rows.sort(key=lambda r: (-r["sales"], -r["clicks"], r["adgroup"]))
+    tot = parse.funnel({**{k: sum(r[k] for r in rows) for k in
+                           ("clicks", "dpv", "atc", "purchases", "sales", "brb")},
+                        "adgroup": "TOTAL"})
+    payload = {
+        "agency": {"slug": sl, "name": ag["name"]},
+        "month": m,
+        "credited_incremental": d["credits"].get(m, {}).get(sl),
+        "rows": rows, "totals": tot,
+        "days_with_data": len(covered),
+        "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    # Belt and braces: nothing outside the allow-list ever leaves this process.
+    ALLOWED = {"agency", "month", "credited_incremental", "rows", "totals",
+               "days_with_data", "published_at"}
+    leaked = set(payload) - ALLOWED
+    if leaked:
+        raise HTTPException(500, f"Refusing to publish unexpected fields: {leaked}")
+
+    import json as _json
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(
+        f"{AGENCY_BASE_URL}/api/receive",
+        data=_json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 "X-Publish-Secret": PUBLISH_SECRET,
+                 "X-Agency-Token": ag["token"]},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = resp.read(4096).decode("utf-8", "replace")
+            ok = 200 <= resp.status < 300
+    except urllib.error.HTTPError as e:
+        ok, body = False, f"{e.code}: {e.read(500).decode('utf-8', 'replace')}"
+    except Exception as e:                      # noqa: BLE001 - surface anything
+        ok, body = False, str(e)
+    store.record_publish(sl, [m], ok, body[:300])
+    if not ok:
+        raise HTTPException(502, f"The agency box refused the publish: {body[:300]}")
+    return {"ok": True, "agency": sl, "month": m, "rows": len(rows),
+            "detail": f"{ag['name']} can now see {m}: {len(rows)} link(s), "
+                      f"{tot['sales']:,.2f} attributed, credit "
+                      f"{payload['credited_incremental']}."}
+
+
+@app.post("/api/receive")
+async def receive(request: Request):
+    """Agency box only. Accepts one published slice from the internal hub."""
+    if not IS_AGENCY:
+        raise HTTPException(404, "Not found")
+    require_publisher(request.headers.get("X-Publish-Secret"))
+    try:
+        payload = await request.json()
+    except Exception:                           # noqa: BLE001
+        raise HTTPException(400, "Body must be JSON.")
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Body must be a JSON object.")
+    ag = payload.get("agency") or {}
+    month = payload.get("month") or ""
+    if not _MONTH.match(str(month)):
+        raise HTTPException(400, "month must be YYYY-MM.")
+    slug = str(ag.get("slug") or "").strip()
+    if not slug:
+        raise HTTPException(400, "agency.slug is required.")
+    held = (store.load().get("agency") or {}).get("slug")
+    if held and held != slug:
+        raise HTTPException(409, f"This box belongs to {held!r}; refusing a "
+                                 f"publish for {slug!r}.")
+    tok = request.headers.get("X-Agency-Token") or ""
+    if tok:
+        store.set_setting("agency_token", tok)
+    store.set_agency_identity(slug, str(ag.get("name") or slug))
+    store.put_period(month, {
+        "month": month,
+        "credited_incremental": payload.get("credited_incremental"),
+        "rows": payload.get("rows") or [],
+        "totals": payload.get("totals") or {},
+        "days_with_data": payload.get("days_with_data") or 0,
+        "published_at": payload.get("published_at") or "",
+    })
+    store.audit("receive", f"{slug} {month}", after={"rows": len(payload.get("rows") or [])})
+    return {"ok": True, "stored": month}
 
 
 # ---------------------------------------------------------------- settings
@@ -280,6 +563,8 @@ async def delete(admin: str = Form(...), day: str = Form(""),
 @app.get("/api/data")
 async def data(token: str = Query(...), start: str = Query(""), end: str = Query("")):
     require_view(token)
+    if IS_AGENCY:
+        return agency_data(token)
     d = store.load()
     s = d["settings"]
     baseline = float(s.get("baseline_monthly") or 0)
@@ -320,9 +605,16 @@ async def data(token: str = Query(...), start: str = Query(""), end: str = Query
                        "sales": round(sum(x.get("sales", 0.0) for x in dr), 2)})
 
     sales_days = store.sales_in_range(d, a, b)
-    total_sales = round(sum(x["sales"] for x in sales_days), 2)
+    total_sales, manual_months, daily_days, basis = store.revenue_for_range(d, a, b)
+    # A manually entered month covers every day in it, so coverage is the union
+    # of daily rows and days inside a manual month. Without this the hub would
+    # warn about "missing" days that are in fact accounted for.
+    covered_rev = set(daily_days)
+    for m in manual_months:
+        covered_rev.update(day for day in store.iter_days(a, b)
+                           if store.month_of(day) == m)
     inc = parse.incremental(total_sales, baseline, ndays,
-                            days_with_data=len(sales_days))
+                            days_with_data=len(covered_rev))
     inc["attributed_sales"] = tot["sales"]
     # Never divide by a negative or zero denominator, and never apportion
     # against an uplift that does not exist.
@@ -334,9 +626,11 @@ async def data(token: str = Query(...), start: str = Query(""), end: str = Query
     inc["commission_due"] = (round(max(0.0, inc["incremental"]) * commission, 2)
                              if inc["baseline_set"] else None)
     inc["commission_pct"] = commission
-    inc["sales_days_with_data"] = len(sales_days)
+    inc["sales_days_with_data"] = len(covered_rev)
+    inc["revenue_basis"] = basis
+    inc["manual_months"] = manual_months
 
-    missing_sales = [day for day in store.iter_days(a, b) if day not in d["sales"]]
+    missing_sales = [day for day in store.iter_days(a, b) if day not in covered_rev]
     missing_attr = [day for day in store.iter_days(a, b) if day not in d["daily"]]
 
     snaps = [{"key": k, **{kk: vv for kk, vv in v.items() if kk != "rows"},
@@ -358,9 +652,41 @@ async def data(token: str = Query(...), start: str = Query(""), end: str = Query
         "incremental": inc, "sales_days": sales_days,
         "tags": d["tags"], "snapshots": snaps,
         "uploads": d["uploads"][:25], "audit": d["audit"][:25],
-        "has_sales": bool(sales_days), "has_attribution": bool(rows),
-        "any_data": bool(d["sales"] or d["daily"]),
+        "has_sales": bool(covered_rev), "has_attribution": bool(rows),
+        "any_data": bool(d["sales"] or d["daily"] or d["months"]),
         "is_admin": is_admin(token),
+        "role": ROLE,
+        "months": [{"month": m, **v} for m, v in sorted(d["months"].items(),
+                                                        reverse=True)],
+        "agencies": [{"slug": k, "name": v["name"], "active": v.get("active", True),
+                      "token": v.get("token", "") if is_admin(token) else "",
+                      "created": v.get("created", "")}
+                     for k, v in sorted(d["agencies"].items())],
+        "agency_totals": store.agency_totals(d, a, b),
+        "credits": d["credits"],
+        "published": d["published"],
+        "agency_base_url": AGENCY_BASE_URL if is_admin(token) else "",
+        "can_publish": bool(AGENCY_BASE_URL and PUBLISH_SECRET),
+    })
+
+
+def agency_data(token: str) -> JSONResponse:
+    """
+    The agency view. Reads only this box's published periods. There is no
+    range maths here because there is no raw data here — only the monthly
+    slices the internal hub chose to send.
+    """
+    d = store.load()
+    me = d.get("agency") or {}
+    periods = d.get("periods") or {}
+    months = sorted(periods, reverse=True)
+    return JSONResponse({
+        "ok": True, "role": "agency", "is_admin": False,
+        "agency": {"slug": me.get("slug", ""), "name": me.get("name", "")},
+        "months": months,
+        "periods": [periods[m] for m in months],
+        "latest": periods[months[0]] if months else None,
+        "any_data": bool(months),
     })
 
 
@@ -369,13 +695,13 @@ async def data(token: str = Query(...), start: str = Query(""), end: str = Query
 @app.get("/hub", response_class=HTMLResponse)
 async def hub(token: str = Query("")):
     require_view(token)
-    return HTMLResponse(ui.page(token=token, admin=False))
+    return HTMLResponse(ui.page(token=token, admin=False, role=ROLE))
 
 
 @app.get("/admin", response_class=HTMLResponse)
 async def admin_page(admin: str = Query("")):
     require_admin(admin)
-    return HTMLResponse(ui.page(token=admin, admin=True))
+    return HTMLResponse(ui.page(token=admin, admin=True, role=ROLE))
 
 
 @app.get("/health")

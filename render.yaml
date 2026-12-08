@@ -1,6 +1,8 @@
 services:
+  # ---------------------------------------------------------------- internal
+  # The full hub. Only the brand team ever gets a link to this host.
   - type: web
-    name: nb-amazon-hub
+    name: nb-amazon-hub-internal
     runtime: python
     plan: starter            # free plan has no disk; uploads must survive a restart
     buildCommand: pip install -r requirements.txt
@@ -11,9 +13,44 @@ services:
       mountPath: /var/data
       sizeGB: 1
     envVars:
+      - key: HUB_ROLE
+        value: internal
       - key: ADMIN_TOKEN
         sync: false
-      - key: AGENCY_TOKEN
+      - key: AGENCY_TOKEN        # internal read-only view, for your own team
         sync: false
       - key: DATA_STORE_PATH
         value: /var/data/nb-amazon-hub.json
+      # Where to publish agency slices, and the shared secret that authorises it.
+      # PUBLISH_SECRET must match the value on the agency service.
+      - key: AGENCY_BASE_URL
+        sync: false
+      - key: PUBLISH_SECRET
+        sync: false
+
+  # ---------------------------------------------------------------- agency
+  # Separate service, separate disk. It holds nothing but the monthly slices
+  # the internal hub published to it: one agency's own ad groups and the credit
+  # set by hand. No revenue, no baseline, no other agency. Those are not hidden
+  # behind a permission check — they were never written here.
+  #
+  # Deliberately has NO ADMIN_TOKEN. Every mutating route 404s on this role, so
+  # even the internal admin token is inert against this host.
+  - type: web
+    name: nb-amazon-hub-agency
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: HUB_ROLE
+        value: agency
+      - key: DATA_STORE_PATH
+        value: /var/data/nb-amazon-hub-agency.json
+      - key: PUBLISH_SECRET      # must equal the internal service's value
+        sync: false

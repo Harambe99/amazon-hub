@@ -17,21 +17,75 @@ registered the same views are fed from the API instead.
 `store.py` has no HTTP client at all, and a test asserts that. It is the only
 module that writes, and it writes to local disk.
 
+## Two services, not one
+
+The hub runs as **two separate Render services from this one repo**, chosen by
+`HUB_ROLE`.
+
+| Role | What it is |
+|---|---|
+| `internal` | The full hub. Manual monthly revenue, attribution uploads stamped per agency, hand-set incremental credit per agency per month, and a publish action. |
+| `agency` | A read-only box holding **nothing but the slices published to it** — one agency's own ad groups and the credit you set. |
+
+The agency box has no revenue, no baseline, no commission rate and no other
+agency's links. Those are not withheld by a permission check; they were never
+written to its disk. It is also given **no `ADMIN_TOKEN`**, and every mutating
+route returns 404 on that role, so a leaked internal admin token is inert
+against it.
+
+This matters commercially: you work with several agencies at once, and one
+being able to see another's numbers — or your revenue — costs trust that is
+hard to win back. A role flag inside a single service would put every agency
+one bug away from each other.
+
+### How a month reaches an agency
+
+1. Upload the attribution export on the internal hub, picking which agency it
+   belongs to. Every row is stamped at upload.
+2. Type the month's revenue on **Manage** (or upload a sales export).
+3. Set that agency's incremental credit for the month, by hand.
+4. Press **Publish**. The internal hub POSTs that agency's slice to
+   `AGENCY_BASE_URL/api/receive`, authorised by `PUBLISH_SECRET`.
+
+The payload is checked against an allow-list before it leaves the process, and
+a test asserts the exact set of keys — so adding a field to the internal store
+cannot quietly start shipping it.
+
+### Uploads are merged per agency, not per day
+
+Several agencies report the same calendar day. A whole-day replace would delete
+whichever uploaded first, silently, and you would only notice when their
+published report came back empty. Re-uploading replaces **that agency's** rows
+for the day and leaves the others alone.
+
 ## Access
 
-| Env var | Grants |
-|---|---|
-| `ADMIN_TOKEN` | upload and settings — `/admin?admin=…` |
-| `AGENCY_TOKEN` | read only — `/hub?token=…` |
+| Env var | Role | Grants |
+|---|---|---|
+| `ADMIN_TOKEN` | internal | upload, settings, publish — `/admin?admin=…` |
+| `AGENCY_TOKEN` | internal | your own team's read-only view — `/hub?token=…` |
+| per-agency token | agency | that agency's own report — `/hub?token=…` |
+| `PUBLISH_SECRET` | both | authorises internal → agency publishes |
 
-The read-only token cannot upload or change settings. Verified by test.
+Per-agency tokens are generated when you add an agency on **Manage** and are
+readable there afterwards. They are never written to the audit log.
+
+## Monthly revenue
+
+Revenue can be typed per month instead of uploaded. A manual month **overrides**
+any daily rows for that month rather than adding to them, and a part-month date
+range is **pro-rated** from it — so a ten-day range inside a $3,000 month reports
+$1,000, not $3,000.
 
 ## Configuration
 
 | Env var | Purpose |
 |---|---|
-| `ADMIN_TOKEN` | required |
-| `AGENCY_TOKEN` | required |
+| `HUB_ROLE` | `internal` or `agency`. Defaults to `internal`. |
+| `ADMIN_TOKEN` | required on internal; must NOT be set on agency |
+| `AGENCY_TOKEN` | internal read-only view |
+| `PUBLISH_SECRET` | shared by both services; authorises a publish |
+| `AGENCY_BASE_URL` | internal only — where to publish to |
 | `DATA_STORE_PATH` | where the JSON store lives; use a mounted disk in production |
 | `DEFAULT_BASELINE_MONTHLY` | first-run baseline, editable in the UI afterwards |
 | `DEFAULT_COMMISSION_PCT` | first-run commission rate, e.g. `0.2` |
