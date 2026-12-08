@@ -1434,3 +1434,331 @@ function render(){
 load();
 </script>
 """
+
+
+def upload_page(token: str) -> str:
+    return _UPLOAD_HTML.replace("__TOKEN_ATTR__", html.escape(token or "", quote=True))
+
+
+_UPLOAD_HTML = r"""<!doctype html><html lang=en><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Upload exports</title>
+<style>
+:root{
+  color-scheme:light;
+  --bg:#F3EADA; --surface:#FFFDF8; --surface-2:#FAF3E4;
+  --ink:#2C150D; --ink-2:#53372A; --ink-3:#7D6652;
+  --line:#E3D6BE; --line-2:#CBB894;
+  --mango:#F98403; --mango-ink:#8A4A00; --mango-tint:#FFEBD2;
+  --pos:#1E641C; --pos-tint:#E6EFE1;
+  --neg:#A3302B; --neg-tint:#F8E5E2;
+  --warn:#8A5A00; --warn-tint:#FBF0D4;
+  --hatch-est:repeating-linear-gradient(135deg,#CBB894 0 3px,#E0D2B8 3px 7px);
+  --hatch-void:repeating-linear-gradient(45deg,#E3D6BE 0 2px,transparent 2px 6px);
+  --f-ui:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --f-num:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+  --t-cap:10px; --t-xs:11.5px; --t-sm:13px; --t-md:14px;
+  --t-n1:16px; --t-n2:20px; --t-n3:26px; --t-n4:32px; --t-n5:clamp(32px,7vw,48px);
+  --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px; --s6:32px; --s7:40px;
+  --r:6px; --r-s:3px;
+}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font:var(--t-md)/1.45 var(--f-ui);margin:0}
+.num{font-family:var(--f-num);font-variant-numeric:tabular-nums}
+:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+h2{font:650 var(--t-cap)/1 var(--f-ui);letter-spacing:.09em;text-transform:uppercase;
+   color:var(--ink-3);margin:var(--s5) 0 var(--s2)}
+
+.bar{position:sticky;top:0;z-index:40;background:var(--surface);
+ border-bottom:1px solid var(--line);box-shadow:0 8px 16px -14px rgba(44,21,13,.55)}
+.bar__r1{display:flex;align-items:center;gap:var(--s3);min-height:46px;
+ padding:4px var(--s4);max-width:1320px;margin:0 auto;flex-wrap:wrap}
+.bar__r2{display:flex;align-items:flex-end;gap:var(--s3);padding:6px var(--s4);
+ max-width:1320px;margin:0 auto;border-top:1px solid var(--line);flex-wrap:wrap}
+.sp{flex:1}
+.mark{display:flex;align-items:center;gap:7px;font-weight:700;font-size:15px}
+.mark i{width:9px;height:9px;border-radius:50%;background:var(--mango);flex:none}
+.seg{display:flex;background:var(--surface-2);border:1px solid var(--line);
+ border-radius:var(--r-s);padding:2px}
+.seg button{font:650 var(--t-sm)/1 var(--f-ui);padding:7px 14px;border:0;
+ border-radius:2px;background:none;color:var(--ink-3);cursor:pointer}
+.seg button[aria-selected=true]{background:var(--ink);color:#FFFAF0}
+main{max-width:1320px;margin:0 auto;padding:var(--s4) var(--s4) var(--s7)}
+
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:var(--t-cap);
+ letter-spacing:.09em;text-transform:uppercase;font-weight:650;padding:3px 7px;
+ border-radius:var(--r-s);background:var(--surface-2);color:var(--ink-3);
+ border:1px solid var(--line);white-space:nowrap}
+.chip b{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.chip--ok{background:var(--pos-tint);color:var(--pos);border-color:#C4D8BB}
+.chip--warn{background:var(--warn-tint);color:var(--warn);border-color:#E7D4A4}
+.chip--neg{background:var(--neg-tint);color:var(--neg);border-color:#EBC6C1}
+.chip--void{background:none;border-style:dashed;border-color:var(--line-2)}
+
+label{display:block;font-size:var(--t-cap);letter-spacing:.09em;
+ text-transform:uppercase;color:var(--ink-3);font-weight:650;margin-bottom:3px}
+input,select{font:var(--t-sm)/1 var(--f-ui);padding:7px 9px;border:1px solid var(--line);
+ border-radius:var(--r-s);background:var(--surface);color:var(--ink)}
+input[type=date],input[type=number],input[type=text]{font-size:16px;padding:5px 8px}
+.btn{font:650 var(--t-sm)/1 var(--f-ui);padding:8px 13px;border:1px solid var(--line);
+ border-radius:var(--r-s);background:var(--surface);color:var(--ink);cursor:pointer}
+.btn--go{background:var(--ink);color:#FFFAF0;border-color:var(--ink)}
+.btn--danger{color:var(--neg);border-color:#EBC6C1}
+.btn:disabled{opacity:.45;cursor:default}
+.presets{display:flex;gap:5px;flex-wrap:wrap}
+.presets button{font:650 var(--t-xs)/1 var(--f-ui);padding:6px 10px;border-radius:999px;
+ border:1px solid var(--line);background:var(--surface-2);color:var(--ink-3);cursor:pointer}
+.presets button[aria-pressed=true]{background:var(--ink);color:#FFFAF0;border-color:var(--ink)}
+
+.cov{display:flex;flex-direction:column;gap:2px}
+.cov__row{display:flex;align-items:center;gap:6px;height:15px}
+.cov__k{font-size:var(--t-cap);letter-spacing:.09em;text-transform:uppercase;
+ color:var(--ink-3);width:30px;text-align:right}
+.cov__cells{display:flex;gap:1px}
+.cov__cells button{width:5px;height:11px;border:0;padding:0;border-radius:1px;
+ background:var(--mango);cursor:pointer}
+.cov__cells .zero{background:var(--ink-3)}
+.cov__cells .off{background:var(--hatch-void);box-shadow:inset 0 0 0 1px var(--line)}
+.cov__n{font-size:var(--t-xs);color:var(--ink-3)}
+
+.alert{border:1px solid var(--line);border-left:3px solid var(--ink-3);
+ border-radius:var(--r);padding:11px 14px;margin:0 0 var(--s3);font-size:var(--t-sm);
+ max-width:70ch;background:var(--surface)}
+.alert b{display:block;margin-bottom:2px}
+.alert--err{background:var(--neg-tint);border-color:#EBC6C1;border-left-color:var(--neg);color:#6E201C}
+.alert--warn{background:var(--warn-tint);border-color:#E7D4A4;border-left-color:var(--warn);color:#6B4600}
+.alert--info{background:var(--mango-tint);border-color:#F2D4AC;border-left-color:var(--mango);color:#6B3A00}
+
+.sheet{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,.9fr);
+ gap:var(--s4);align-items:start}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);
+ padding:var(--s4)}
+.panel--key{border-top:2px solid var(--mango)}
+.panel--key.is-neg{border-top-color:var(--neg)}
+.panel--key.is-blocked{border-top-color:var(--warn)}
+.hero{font:650 var(--t-n5)/1.02 var(--f-num);letter-spacing:-.02em;
+ font-variant-numeric:tabular-nums;margin:var(--s1) 0;min-height:1.02em}
+.hero.neg{color:var(--neg)}
+.hero.void{color:var(--ink-3)}
+.sub{font-size:var(--t-sm);color:var(--ink-2)}
+
+.recpt{width:100%;border-collapse:collapse;font-size:var(--t-sm);margin-top:var(--s3)}
+.recpt td{padding:6px 0;border-bottom:1px solid var(--line)}
+.recpt td:last-child{text-align:right;font-family:var(--f-num);
+ font-variant-numeric:tabular-nums}
+.recpt tr.res td{border-bottom:3px double var(--ink);font-weight:700;
+ font-size:var(--t-n1);padding-top:9px}
+.recpt tr.sub td{border-bottom:0;padding-top:0;font-size:var(--t-xs);color:var(--ink-3)}
+.est{background:var(--hatch-est);padding:0 4px;border-radius:2px}
+
+.figures{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+ gap:1px;background:var(--line);border:1px solid var(--line);border-radius:var(--r);
+ overflow:hidden}
+.fig{background:var(--surface);padding:var(--s3) var(--s4)}
+.fig__k{font-size:var(--t-cap);letter-spacing:.09em;text-transform:uppercase;
+ color:var(--ink-3);font-weight:650}
+.fig__v{font:650 var(--t-n2)/1.1 var(--f-num);font-variant-numeric:tabular-nums;
+ margin-top:3px}
+.fig__n{font-size:var(--t-xs);color:var(--ink-3);margin-top:2px}
+
+.fun{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);
+ border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
+.fun__s{background:var(--surface);padding:var(--s3) var(--s4);position:relative}
+.fun__bar{height:4px;border-radius:2px;background:var(--ink);margin-bottom:var(--s2)}
+.fun__s:last-child .fun__bar{background:var(--mango)}
+.fun__v{font:650 var(--t-n4)/1 var(--f-num);font-variant-numeric:tabular-nums}
+.fun__k{font-size:var(--t-cap);letter-spacing:.09em;text-transform:uppercase;
+ color:var(--ink-3);font-weight:650;margin-top:4px}
+.fun__r{font-size:var(--t-xs);color:var(--ink-3);margin-top:2px}
+
+.wrap{overflow-x:auto;background:var(--surface);border:1px solid var(--line);
+ border-radius:var(--r)}
+table.grid{border-collapse:collapse;width:100%;font-size:var(--t-sm)}
+.grid th,.grid td{padding:8px 11px;text-align:right;white-space:nowrap;
+ border-bottom:1px solid var(--line)}
+.grid th{background:var(--surface-2);font-size:var(--t-cap);letter-spacing:.09em;
+ text-transform:uppercase;color:var(--ink-3);font-weight:650;position:sticky;top:0}
+.grid th:first-child,.grid td:first-child{text-align:left}
+.grid td.n{font-family:var(--f-num);font-variant-numeric:tabular-nums}
+.grid tbody tr:last-child td{border-bottom:0}
+.grid tr.tot td{font-weight:700;background:var(--surface-2);
+ border-top:3px double var(--ink)}
+.bar2{height:7px;border-radius:3px;background:var(--surface-2);min-width:60px;
+ overflow:hidden;display:block}
+.bar2 i{display:block;height:100%;background:var(--mango)}
+.tick{display:inline-block;width:2px;height:11px;background:var(--ink-3)}
+.muted{color:var(--ink-3)}
+a{color:var(--mango-ink)}
+
+.empty{background:var(--surface);border:1px dashed var(--line-2);border-radius:var(--r);
+ padding:var(--s6);text-align:center;color:var(--ink-2);max-width:62ch;margin:0 auto}
+.empty h3{margin:0 0 var(--s2);font-size:var(--t-n1)}
+
+details.up{background:var(--surface);border:1px solid var(--line);
+ border-left:3px solid var(--mango);border-radius:var(--r);margin-bottom:var(--s4)}
+details.up>summary{cursor:pointer;padding:12px 16px;font-weight:700;font-size:var(--t-md)}
+details.up .body{padding:0 16px 16px}
+.row{display:flex;gap:var(--s3);align-items:flex-end;flex-wrap:wrap}
+
+@media (max-width:980px){ .sheet{grid-template-columns:1fr} .fun{grid-template-columns:repeat(2,1fr)} }
+@media (max-width:720px){
+  .grid thead{display:none}
+  .grid tr{display:block;border-bottom:1px solid var(--line);padding:var(--s2) 0}
+  .grid td{display:flex;justify-content:space-between;border:0;padding:3px var(--s3);
+   white-space:normal;text-align:right}
+  .grid td::before{content:attr(data-k);font-size:var(--t-cap);letter-spacing:.09em;
+   text-transform:uppercase;color:var(--ink-3);font-weight:650;text-align:left;
+   margin-right:var(--s3)}
+  .grid th{position:static}
+}
+@media print{
+  .bar,.up,.presets,.btn{display:none!important}
+  body{background:#fff} .panel,.wrap,.figures{break-inside:avoid}
+  [hidden]{display:revert!important}
+}
+main{max-width:860px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);
+ padding:var(--s5);margin-bottom:var(--s4)}
+.card h1{font:700 var(--t-n2)/1.2 var(--f-ui);margin:0 0 4px}
+.grid{display:flex;gap:var(--s3);align-items:flex-end;flex-wrap:wrap;margin:var(--s4) 0}
+.days{display:flex;flex-wrap:wrap;gap:3px;margin-top:var(--s2)}
+.days button{font:650 var(--t-xs)/1 var(--f-num);padding:5px 7px;border-radius:var(--r-s);
+ border:1px solid var(--line);background:var(--surface-2);color:var(--ink-3);cursor:pointer}
+.days button.miss{background:var(--warn-tint);border-color:#E7D4A4;color:var(--warn)}
+.days button[aria-pressed=true]{background:var(--ink);color:#FFFAF0;border-color:var(--ink)}
+table{width:100%;border-collapse:collapse;font-size:var(--t-sm);margin-top:var(--s3)}
+th{font:650 var(--t-cap)/1 var(--f-ui);letter-spacing:.09em;text-transform:uppercase;
+ color:var(--ink-3);text-align:left;padding:7px 8px;border-bottom:1px solid var(--line)}
+td{padding:7px 8px;border-bottom:1px solid var(--line)}
+</style>
+<body data-token="__TOKEN_ATTR__">
+<header class=bar>
+  <div class=bar__r1>
+    <span class=mark><i></i>Upload exports</span>
+    <div class=sp></div>
+    <span class=chip id=scope></span>
+  </div>
+</header>
+<main>
+  <div class=card>
+    <h1>Upload an Amazon export</h1>
+    <p class=sub style="margin:0">The file's own header decides what it is, so the
+      filename does not matter. Re-uploading a day you already sent replaces it,
+      so running twice is safe.</p>
+    <div class=grid id=form></div>
+    <div id=out role=status aria-live=polite></div>
+  </div>
+  <div class=card id=gaps></div>
+  <div class=card id=log></div>
+</main>
+
+<script>
+"use strict";
+const TOKEN = document.body.dataset.token || "";
+let CTX = null, DAY = "";
+
+const $ = s => document.querySelector(s);
+function el(tag, attrs, text){
+  const n = document.createElement(tag);
+  if (attrs) for (const k in attrs) { if (attrs[k] != null) n.setAttribute(k, attrs[k]); }
+  if (text != null) n.textContent = String(text);   /* never innerHTML */
+  return n;
+}
+function add(p, ...k){ k.forEach(x => x != null && p.append(x)); return p; }
+
+async function boot(){
+  const r = await fetch("/api/upload-context?token=" + encodeURIComponent(TOKEN));
+  if (!r.ok) { return note($("#out"), "That link is not valid.", "err"); }
+  CTX = await r.json();
+  DAY = CTX.yesterday;
+  $("#scope").textContent = CTX.scope;
+  draw();
+}
+
+function note(host, text, kind){
+  host.replaceChildren(el("div", {class:"alert alert--" + (kind||"info")}, text));
+}
+
+function draw(){
+  const f = $("#form"); f.replaceChildren();
+  const wrap = (lab, node) => add(el("div"), el("label", null, lab), node);
+
+  const file = el("input", {type:"file", id:"file", accept:".csv,.txt,.tsv"});
+  const ag = el("select", {id:"agency"});
+  (CTX.agencies || []).forEach(a => add(ag, el("option", {value:a.slug}, a.name)));
+  if (!(CTX.agencies || []).length)
+    add(ag, el("option", {value:""}, "\u2014 no agencies \u2014"));
+  const day = el("input", {type:"date", id:"day", value:DAY, max:CTX.yesterday});
+  day.onchange = () => { DAY = day.value; };
+  const go = el("button", {class:"btn btn--go", id:"go"}, "Upload");
+  go.onclick = send;
+  add(f, wrap("File", file), wrap("Agency", ag), wrap("Day", day), go);
+
+  const g = $("#gaps"); g.replaceChildren();
+  add(g, el("h2", null, "Days not yet uploaded, last 30"));
+  const miss = CTX.missing_last_30 || [];
+  if (!miss.length) {
+    add(g, el("p", {class:"sub"}, "None \u2014 every day of the last 30 is in."));
+  } else {
+    add(g, el("p", {class:"sub"}, miss.length + " missing. Click one to target it."));
+    const row = el("div", {class:"days"});
+    miss.slice(-30).forEach(dd => {
+      const b = el("button", {type:"button", class:"miss"}, dd.slice(5));
+      b.setAttribute("aria-pressed", String(dd === DAY));
+      b.onclick = () => { DAY = dd; $("#day").value = dd; draw(); };
+      add(row, b);
+    });
+    add(g, row);
+  }
+  if (!CTX.has_tags)
+    add(g, el("div", {class:"alert alert--warn"},
+      "No tag mapping uploaded yet. Send the Attribution Tags export first, "
+      + "or ad groups will show as unmapped."));
+
+  const l = $("#log"); l.replaceChildren();
+  add(l, el("h2", null, "Last 10 uploads"));
+  if (!(CTX.uploads || []).length) {
+    add(l, el("p", {class:"sub"}, "Nothing uploaded yet."));
+  } else {
+    const t = el("table"), hh = el("tr");
+    ["When","Kind","File","Rows","Scope"].forEach(h => add(hh, el("th", null, h)));
+    add(t, add(el("thead"), hh));
+    const tb = el("tbody");
+    CTX.uploads.forEach(u => {
+      const tr = el("tr");
+      add(tr, el("td", null, (u.when||"").replace("T"," ").slice(0,16)),
+          el("td", null, u.kind), el("td", null, u.file),
+          el("td", null, u.rows), el("td", null, u.detail || "\u2014"));
+      add(tb, tr);
+    });
+    add(t, tb); add(l, t);
+  }
+}
+
+async function send(){
+  const file = $("#file"), go = $("#go"), out = $("#out");
+  if (!file.files[0]) return note(out, "Choose a file first.", "err");
+  go.disabled = true;
+  note(out, "Uploading\u2026");
+  const fd = new FormData();
+  fd.append("admin", TOKEN);
+  fd.append("file", file.files[0]);
+  fd.append("agency", $("#agency").value || "");
+  fd.append("day", $("#day").value || "");
+  let j = {}, ok = false;
+  try {
+    const r = await fetch("/api/upload", {method:"POST", body:fd});
+    ok = r.ok;
+    try { j = await r.json(); } catch(e) {}
+    if (!ok && !j.detail) j.detail = "HTTP " + r.status;
+  } catch(e) { j = {detail: String(e)}; }
+  go.disabled = false;
+  /* A machine reading this page needs one unambiguous marker, not a colour. */
+  note(out, (ok ? "UPLOAD OK \u2014 " : "UPLOAD FAILED \u2014 ")
+            + (j.detail || ""), ok ? "info" : "err");
+  if (ok) { file.value = ""; await boot(); }
+}
+
+boot();
+</script>
+"""

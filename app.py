@@ -42,6 +42,10 @@ import ui
 
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 AGENCY_TOKEN = os.getenv("AGENCY_TOKEN", "")
+# A token for whatever drives the browser on your behalf. It can POST exports
+# and nothing else — no settings, no publish, no wipe. A bot that gets confused,
+# or a link that leaks, cannot change a number or show a client the wrong one.
+UPLOAD_TOKEN = os.getenv("UPLOAD_TOKEN", "")
 PUBLISH_SECRET = os.getenv("PUBLISH_SECRET", "")
 AGENCY_BASE_URL = os.getenv("AGENCY_BASE_URL", "").rstrip("/")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
@@ -126,6 +130,20 @@ def is_admin(t: Optional[str]) -> bool:
     return bool(ADMIN_TOKEN and t and _eq(t, ADMIN_TOKEN))
 
 
+def require_uploader(t: Optional[str]) -> None:
+    """Admin may upload. So may the upload-only token. Nothing else may."""
+    internal_only()
+    if is_admin(t):
+        return
+    if UPLOAD_TOKEN and t and _eq(t, UPLOAD_TOKEN):
+        return
+    raise HTTPException(401, "upload token required")
+
+
+def is_uploader_only(t: Optional[str]) -> bool:
+    return bool(UPLOAD_TOKEN and t and _eq(t, UPLOAD_TOKEN) and not is_admin(t))
+
+
 def require_publisher(secret: Optional[str]) -> None:
     if not PUBLISH_SECRET:
         raise HTTPException(503, "This box accepts no publishes: PUBLISH_SECRET "
@@ -188,7 +206,7 @@ def _today() -> str:
 async def upload(admin: str = Form(...), file: UploadFile = File(...),
                  day: str = Form(""), start: str = Form(""), end: str = Form(""),
                  label: str = Form(""), agency: str = Form("")):
-    require_admin(admin)
+    require_uploader(admin)
     agency = (agency or "").strip()
     if agency:
         known = store.load()["agencies"]
@@ -782,6 +800,47 @@ async def hub(token: str = Query("")):
 async def admin_page(admin: str = Query("")):
     require_admin(admin)
     return HTMLResponse(ui.page(token=admin, admin=True, role=ROLE))
+
+
+@app.get("/upload", response_class=HTMLResponse)
+async def upload_page(token: str = Query("")):
+    """
+    A page with the upload form and nothing else, for whatever drives the
+    browser on your behalf. No settings, no publish, no wipe, no revenue.
+    """
+    require_uploader(token)
+    return HTMLResponse(ui.upload_page(token=token))
+
+
+@app.get("/api/upload-context")
+async def upload_context(token: str = Query(...)):
+    """
+    What the upload page needs and nothing more: which agencies exist, which
+    days are already held, and what was last ingested. Deliberately carries no
+    revenue, baseline, commission or per-agency figure, because the caller may
+    be an automation and this is the smallest thing that lets it work.
+    """
+    require_uploader(token)
+    d = store.load()
+    today = _today()
+    yday = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
+    have = sorted(d["daily"])
+    recent = [day for day in store.iter_days(
+        (date.fromisoformat(today) - timedelta(days=29)).isoformat(), yday)]
+    return JSONResponse({
+        "ok": True,
+        "agencies": [{"slug": k, "name": v["name"]}
+                     for k, v in sorted(d["agencies"].items())
+                     if v.get("active", True)],
+        "today": today, "yesterday": yday,
+        "attribution_days_held": have[-60:],
+        "missing_last_30": [day for day in recent if day not in d["daily"]],
+        "has_tags": bool(d["tags"]),
+        "uploads": [{"when": u["when"], "kind": u["kind"], "file": u["file"],
+                     "rows": u["rows"], "detail": u.get("detail", "")}
+                    for u in d["uploads"][:10]],
+        "scope": "upload-only" if is_uploader_only(token) else "admin",
+    })
 
 
 @app.get("/health")

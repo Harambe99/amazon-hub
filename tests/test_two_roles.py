@@ -336,3 +336,82 @@ def test_reset_is_absent_on_an_agency_box(tmp_path):
     c = TestClient(app.app)
     assert c.post("/api/reset", data={"admin": os.environ["ADMIN_TOKEN"],
                                       "confirm": "WIPE"}).status_code == 404
+
+
+def test_upload_token_can_upload_and_nothing_else(tmp_path):
+    """
+    This token is handed to an automation. If it could also publish or wipe,
+    a confused bot could show a client wrong numbers or empty the store.
+    """
+    from fastapi.testclient import TestClient
+    store, app = boot("internal", tmp_path / "int.json",
+                      UPLOAD_TOKEN="up-" + "0" * 24,
+                      AGENCY_BASE_URL="http://agency.invalid",
+                      PUBLISH_SECRET="pub-" + "0" * 24)
+    adm = os.environ["ADMIN_TOKEN"]
+    up = os.environ["UPLOAD_TOKEN"]
+    c = TestClient(app.app)
+    c.post("/api/agency", data={"admin": adm, "name": "ScaleX"})
+
+    csv = ('"Ad group","Channel","Publisher","Click-throughs","Total DPV",'
+           '"Total ATC","Total purchases","Total product sales",'
+           '"Brand Referral Bonus"\n'
+           'scaleX1,Social,Facebook,10,4,2,1,"$100.00","$5.00"\n')
+
+    # It can upload.
+    r = c.post("/api/upload", data={"admin": up, "day": "2026-11-15",
+                                    "agency": "scalex"},
+               files={"file": ("a.csv", csv, "text/csv")})
+    assert r.status_code == 200, r.text
+    assert store.load()["daily"]["2026-11-15"]
+
+    # It can read only the upload context, and that context carries no money.
+    ctx = c.get("/api/upload-context", params={"token": up})
+    assert ctx.status_code == 200
+    body = ctx.json()
+    assert body["scope"] == "upload-only"
+    blob = json.dumps(body)
+    for leak in ("baseline", "commission", "revenue", "credit"):
+        assert leak not in blob.lower(), leak
+
+    # It can do nothing else.
+    for path, data in [("/api/settings", {"admin": up, "baseline_monthly": "99"}),
+                       ("/api/month", {"admin": up, "month": "2026-11",
+                                       "revenue": "1"}),
+                       ("/api/agency", {"admin": up, "name": "Sneaky"}),
+                       ("/api/credit", {"admin": up, "month": "2026-11",
+                                        "agency": "scalex", "amount": "1"}),
+                       ("/api/publish", {"admin": up, "agency": "scalex",
+                                         "month": "2026-11"}),
+                       ("/api/unpublish", {"admin": up, "agency": "scalex"}),
+                       ("/api/reset", {"admin": up, "confirm": "WIPE"}),
+                       ("/api/delete", {"admin": up, "day": "2026-11-15"})]:
+        assert c.post(path, data=data).status_code == 401, path
+
+    # And it cannot read the full dashboard.
+    assert c.get("/api/data", params={"token": up}).status_code == 401
+    assert c.get("/admin", params={"admin": up}).status_code == 401
+    # The wipe it was refused really did not happen.
+    assert store.load()["daily"]["2026-11-15"]
+    assert store.load()["settings"]["baseline_monthly"] != 99
+
+
+def test_upload_page_needs_a_valid_token(tmp_path):
+    from fastapi.testclient import TestClient
+    _, app = boot("internal", tmp_path / "int.json", UPLOAD_TOKEN="up-" + "0" * 24)
+    c = TestClient(app.app)
+    assert c.get("/upload").status_code == 401
+    assert c.get("/upload", params={"token": "nope"}).status_code == 401
+    assert c.get("/upload",
+                 params={"token": os.environ["UPLOAD_TOKEN"]}).status_code == 200
+    # Admin may use it too.
+    assert c.get("/upload",
+                 params={"token": os.environ["ADMIN_TOKEN"]}).status_code == 200
+
+
+def test_upload_page_is_absent_on_an_agency_box(tmp_path):
+    from fastapi.testclient import TestClient
+    _, app = boot("agency", tmp_path / "ag.json", UPLOAD_TOKEN="up-" + "0" * 24)
+    c = TestClient(app.app)
+    assert c.get("/upload",
+                 params={"token": os.environ["UPLOAD_TOKEN"]}).status_code == 404
