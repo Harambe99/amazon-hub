@@ -186,3 +186,29 @@ def test_placeholders_are_substituted():
     html = ui.page(token="TESTTOKEN", admin=True)
     assert "__TOKEN__" not in html and "__ADMIN__" not in html
     assert "TESTTOKEN" in html
+
+
+def test_tab_content_is_not_buried_under_the_upload_panel(tmp_path):
+    """
+    The tabs worked, but the upload panel and a 25-row upload log sat between
+    the tab bar and the tab content, so switching tabs changed nothing you
+    could see. Admin tooling belongs on Manage.
+    """
+    js = (HARNESS
+          .replace("__SAMPLE__", json.dumps(SAMPLE))
+          .replace("__SCRIPT__", _script())
+          .replace('console.log("OK");', r'''
+const checks = [];
+for (const v of ["inc", "att", "mgmt"]) {
+  VIEW = v; render();
+  const up = document.querySelector("#uphost");
+  const want = (v === "mgmt");
+  if (up.hidden !== !want)
+    checks.push(v + ": uphost hidden=" + up.hidden + " expected " + !want);
+}
+if (checks.length) { console.error("TAB LAYOUT:\n" + checks.join("\n")); process.exit(1); }
+console.log("OK");'''))
+    f = tmp_path / "tabs.js"
+    f.write_text(js)
+    r = subprocess.run([NODE, str(f)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr or r.stdout

@@ -318,7 +318,10 @@ function render(){
   $("#p-inc").hidden = VIEW !== "inc";
   $("#p-att").hidden = VIEW !== "att";
   $("#p-mgmt").hidden = VIEW !== "mgmt";
-  $("#uphost").hidden = VIEW === "mgmt";
+  /* Admin tooling lives on Manage. Leaving it above the tab panels pushed
+     the actual content below the fold once the upload log filled up, which
+     read as "the tabs do nothing". */
+  $("#uphost").hidden = VIEW !== "mgmt";
   viewInc($("#p-inc")); viewAtt($("#p-att"));
   if (IS_ADMIN) viewMgmt($("#p-mgmt"));
 }
@@ -1017,7 +1020,15 @@ function refreshLog(){
   ["When","Kind","File","Rows","Scope",""].forEach(h => hr.append(el("th", null, h)));
   add(tbl, add(el("thead"), hr));
   const body = el("tbody");
-  DATA.uploads.forEach(u => {
+  const SHOW = 8;
+  const shown = DATA.uploads.slice(0, SHOW);
+  if (DATA.uploads.length > SHOW) {
+    const more = el("p", {class:"sub"},
+      "Showing the newest " + SHOW + " of " + DATA.uploads.length + ".");
+    more.style.margin = "0 0 var(--s2)";
+    host.append(more);
+  }
+  shown.forEach(u => {
     const tr = el("tr");
     add(tr, el("td", {"data-k":"When"}, u.when.replace("T"," ").slice(0,16)));
     const k = el("td", {"data-k":"Kind"});
