@@ -210,7 +210,10 @@ def test_publish_payload_carries_nothing_but_the_allow_list(tmp_path, monkeypatc
 
     body = sent["body"]
     assert set(body) == {"agency", "month", "credited_incremental", "rows",
-                         "totals", "days_with_data", "published_at"}
+                         "totals", "days", "days_with_data", "published_at"}
+    # The per-day detail must be scoped exactly like the aggregated rows.
+    for day, rows_ in body["days"].items():
+        assert all(r["adgroup"] == "scaleX1" for r in rows_), day
     blob = json.dumps(body)
     assert "21235" not in blob          # revenue stays home
     assert "4300" not in blob           # so does the baseline

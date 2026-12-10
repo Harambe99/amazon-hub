@@ -107,7 +107,19 @@ function mkEl(tag){
     get innerHTML(){return this._html;}, set innerHTML(v){this._html=v; this.children=[];},
     get textContent(){return this._text;}, set textContent(v){this._text=v;},
     get lastChild(){return this.children[this.children.length-1];},
-    querySelector(){return null;}, querySelectorAll(){return [];},
+    querySelector(){return null;},
+    querySelectorAll(sel){
+      const want = String(sel).replace(/[\[\]]/g, "");
+      const out = [], stack = [this];
+      while (stack.length) {
+        const n = stack.shift();
+        (n.children || []).forEach(c => {
+          stack.push(c);
+          if (c.attrs && c.attrs[want] != null) out.push(c);
+        });
+      }
+      return out;
+    },
     get files(){return [];}, value:"",
   };
   return n;
@@ -120,6 +132,10 @@ BODY.dataset.token = "tok-from-attribute";
 BODY.dataset.admin = "1";
 global.document = {
   createElement: mkEl,
+  // The agency page draws SVG; without this the chart throws and every
+  // assertion after it reads a stale value.
+  createElementNS: (ns, tag) => mkEl(tag),
+  createDocumentFragment: () => mkEl("fragment"),
   body: BODY,
   querySelector(sel){ return REG[sel] || (REG[sel] = mkEl("div")); },
   querySelectorAll(){ return []; },
@@ -333,3 +349,112 @@ def test_calendar_wash_never_swallows_the_text():
     base, span = float(ramp.group(1)), float(ramp.group(2))
     assert base + span <= 0.40, f"max wash {base + span} is too dark for text on top"
     assert "var(--ink-3)" not in re.search(r"\.cal__n\{([^}]*)\}", _ui.CSS).group(1)
+
+
+AGENCY_SAMPLE = {
+    "ok": True, "role": "agency", "is_admin": False,
+    "agency": {"slug": "scalex", "name": "<svg onload=alert(1)>ScaleX"},
+    "months": ["2026-12", "2026-11"],
+    "any_data": True,
+    "periods": [
+        {"month": "2026-12", "credited_incremental": None,
+         "published_at": "2026-12-10T08:00:00+00:00", "days_with_data": 2,
+         "rows": [{"adgroup": "scaleX1", "asin": "B0X", "publisher": "Facebook",
+                   "clicks": 30, "dpv": 12, "atc": 5, "purchases": 2,
+                   "sales": 110.0, "brb": 0.0}],
+         "days": {"2026-12-01": [{"adgroup": "scaleX1", "clicks": 10, "dpv": 4,
+                                  "atc": 2, "purchases": 1, "sales": 50.0,
+                                  "brb": 0.0}],
+                  "2026-12-02": [{"adgroup": "scaleX1", "clicks": 20, "dpv": 8,
+                                  "atc": 3, "purchases": 1, "sales": 60.0,
+                                  "brb": 0.0}]}},
+        {"month": "2026-11", "credited_incremental": None,
+         "published_at": "2026-12-01T08:00:00+00:00", "days_with_data": 1,
+         "rows": [{"adgroup": "scaleX2", "asin": "B0Y", "publisher": "TikTok",
+                   "clicks": 5, "dpv": 2, "atc": 1, "purchases": 0,
+                   "sales": 0.0, "brb": 0.0}],
+         "days": {"2026-11-30": [{"adgroup": "scaleX2", "clicks": 5, "dpv": 2,
+                                  "atc": 1, "purchases": 0, "sales": 0.0,
+                                  "brb": 0.0}]}},
+    ],
+}
+
+AGENCY_HARNESS = HARNESS.replace(
+    '''// Drive both tabs with real data, plus every chrome panel that draws from it.''',
+    '''// The agency page drives itself from load(); just let it settle.
+global.__AGENCY__ = true;
+const problems = [];
+if (false) {''').split("if (false) {")[0] + r'''
+// Give the stub what the agency page needs beyond the admin one.
+mkEl("x");  // keep mkEl referenced
+'''
+
+
+def _agency_script() -> str:
+    html = ui.page(token="TESTTOKEN", admin=False, role="agency")
+    return re.search(r"<script>(.*)</script>", html, re.S).group(1)
+
+
+def test_agency_page_ranges_and_charts_without_throwing(tmp_path):
+    """
+    The client-facing page now does real work in the browser: it flattens every
+    published month into one day map, filters by date range, and draws SVG. If
+    any of that throws, the agency sees a blank page and tells the brand.
+    """
+    js = (HARNESS
+          .replace("__SAMPLE__", json.dumps(AGENCY_SAMPLE))
+          .replace("__SCRIPT__", _agency_script())
+          .replace('''DATA = SAMPLE_DATA;
+RANGE = {start:DATA.range.start, end:DATA.range.end};''', "DATA = SAMPLE_DATA;")
+          .replace('''const problems = [];
+for (const v of ["inc","att","mgmt"]) {
+  try { VIEW = v; render(); } catch (e) { problems.push(v + ": " + e.message); }
+}
+for (const fn of ["drawFresh","drawRanger","drawCoverage","drawAlerts","drawUpload"]) {
+  try { eval(fn)(); } catch (e) { problems.push(fn + ": " + e.message); }
+}''', r'''
+const problems = [];
+const days = Object.keys(allDays()).sort();
+if (days.length !== 3) problems.push("allDays flattened " + days.length + " of 3");
+FROM = days[0]; TO = days[days.length-1];
+try { render(); } catch (e) { problems.push("full range: " + e.message); }
+let agg;
+try { agg = aggregate(); } catch (e) { problems.push("aggregate: " + e.message); }
+if (agg) {
+  if (agg.tot.clicks !== 35) problems.push("full-range clicks " + agg.tot.clicks + " != 35");
+  if (agg.rows.length !== 2) problems.push("links " + agg.rows.length + " != 2");
+}
+// Narrow the range and the figures must actually move.
+FROM = "2026-12-01"; TO = "2026-12-02";
+try { render(); agg = aggregate(); } catch (e) { problems.push("narrow: " + e.message); }
+if (agg && agg.tot.clicks !== 30) problems.push("narrowed clicks " + agg.tot.clicks + " != 30");
+if (agg && agg.rows.length !== 1) problems.push("narrowed links " + agg.rows.length + " != 1");
+// The per-link chart must build.
+try { chart(agg.series); } catch (e) { problems.push("chart: " + e.message); }
+''')
+          .replace('''// A panel that silently draws nothing would pass a "did not throw" test, so
+// assert the Manage tab actually produced content and escaped what it drew.
+VIEW = "mgmt"; render();
+const mgmt = document.querySelector("#p-mgmt");
+if (!mgmt.children.length) problems.push("mgmt: rendered nothing");''', "")
+          .replace('''function textOf(n){''', '''const mgmt = {children: [], _html: ""};
+function textOf(n){''')
+          .replace('''const drawn = textOf(mgmt);
+if (!/ScaleX/.test(drawn)) problems.push("mgmt: agency name missing");
+if (!/21,?235/.test(drawn)) problems.push("mgmt: monthly revenue missing");
+// The hostile strings must appear as TEXT, never as live markup.
+if (mgmt._html) problems.push("mgmt: wrote innerHTML");
+if (!/<svg onload=alert\\(2\\)>/.test(drawn))
+  problems.push("mgmt: agency name was not rendered as text");''',
+'''const root = document.querySelector("#root");
+if (!root.children.length) problems.push("agency page rendered nothing");
+const drawn = textOf(root);
+// The brand goes in the header, not #root — assert on what the body drew.
+if (!/scaleX1/.test(drawn)) problems.push("link table missing from the page");
+if (!/Pulling incremental GMV/.test(drawn))
+  problems.push("pending-credit wording missing");
+if (root._html) problems.push("wrote innerHTML");'''))
+    f = tmp_path / "agency.js"
+    f.write_text(js)
+    r = subprocess.run([NODE, str(f)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr or r.stdout

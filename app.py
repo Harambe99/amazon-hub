@@ -533,9 +533,47 @@ def effective_credit(d: Dict[str, Any], month: str, slug: str) -> Optional[float
     return auto_credit(d, month, slug)["amount"]
 
 
+
+def _slice_for(d: Dict[str, Any], slug: str, month: str) -> Dict[str, Any]:
+    """
+    One agency's month: totals, per-link rows, and the per-DAY series behind
+    them. The daily detail is what lets their own page carry a date range and
+    a per-link graph instead of a single frozen monthly figure. It is their
+    own traffic — the same numbers, just not yet added up.
+    """
+    a = f"{month}-01"
+    b = f"{month}-{store.days_in_month(month):02d}"
+    tags = {t["adgroup"]: t for t in d["tags"]}
+    rows_raw, covered = store.adgroups_in_range(d, a, b, agency=slug)
+    rows = []
+    for r in rows_raw:
+        t = tags.get(r["adgroup"], {})
+        rows.append({**parse.funnel(r), "asin": t.get("asin", ""),
+                     "tag_id": t.get("tag_id", "")})
+    rows.sort(key=lambda r: (-r["sales"], -r["clicks"], r["adgroup"]))
+    tot = parse.funnel({**{k: sum(r[k] for r in rows) for k in
+                           ("clicks", "dpv", "atc", "purchases", "sales",
+                            "brb")}, "adgroup": "TOTAL"})
+    days: Dict[str, List[Dict[str, Any]]] = {}
+    for day in store.iter_days(a, b):
+        mine = [r for r in d["daily"].get(day, [])
+                if (r.get("agency") or "") == slug]
+        if not mine:
+            continue
+        days[day] = [{"adgroup": r.get("adgroup", ""),
+                      "clicks": r.get("clicks", 0), "dpv": r.get("dpv", 0),
+                      "atc": r.get("atc", 0),
+                      "purchases": r.get("purchases", 0),
+                      "sales": round(float(r.get("sales", 0.0)), 2),
+                      "brb": round(float(r.get("brb", 0.0)), 2)}
+                     for r in mine]
+    return {"rows": rows, "totals": tot, "days": days,
+            "days_with_data": len(covered)}
+
+
 def _push(ag: Dict[str, Any], payload: Dict[str, Any]) -> tuple:
     ALLOWED = {"agency", "month", "credited_incremental", "rows", "totals",
-               "days_with_data", "published_at"}
+               "days", "days_with_data", "published_at"}
     leaked = set(payload) - ALLOWED
     if leaked:
         raise HTTPException(500, f"Refusing to publish unexpected fields: {leaked}")
@@ -582,23 +620,13 @@ def try_autopublish(slug: str) -> Optional[str]:
         for m in _months_with_rows(d, slug):
             a = f"{m}-01"
             b = f"{m}-{store.days_in_month(m):02d}"
-            rows_raw, covered = store.adgroups_in_range(d, a, b, agency=slug)
-            rows = []
-            for r in rows_raw:
-                t = tags.get(r["adgroup"], {})
-                rows.append({**parse.funnel(r), "asin": t.get("asin", ""),
-                             "tag_id": t.get("tag_id", "")})
-            rows.sort(key=lambda r: (-r["sales"], -r["clicks"], r["adgroup"]))
-            tot = parse.funnel({**{k: sum(r[k] for r in rows) for k in
-                                   ("clicks", "dpv", "atc", "purchases",
-                                    "sales", "brb")}, "adgroup": "TOTAL"})
+            sl_ = _slice_for(d, slug, m)
             rel = store.is_released(d, m, slug)
             ok, body = _push(ag, {
                 "agency": {"slug": slug, "name": ag["name"]},
                 "month": m,
                 "credited_incremental": effective_credit(d, m, slug) if rel else None,
-                "rows": rows, "totals": tot,
-                "days_with_data": len(covered),
+                **sl_,
                 "published_at": datetime.now(timezone.utc).isoformat(
                     timespec="seconds"),
             })
@@ -641,18 +669,8 @@ async def publish(admin: str = Form(...), agency: str = Form(...),
     tags = {t["adgroup"]: t for t in d["tags"]}
     done, held, failed = [], [], []
     for m in months:
-        a = f"{m}-01"
-        b = f"{m}-{store.days_in_month(m):02d}"
-        rows_raw, covered = store.adgroups_in_range(d, a, b, agency=sl)
-        rows = []
-        for r in rows_raw:
-            t = tags.get(r["adgroup"], {})
-            rows.append({**parse.funnel(r), "asin": t.get("asin", ""),
-                         "tag_id": t.get("tag_id", "")})
-        rows.sort(key=lambda r: (-r["sales"], -r["clicks"], r["adgroup"]))
-        tot = parse.funnel({**{k: sum(r[k] for r in rows) for k in
-                               ("clicks", "dpv", "atc", "purchases", "sales",
-                                "brb")}, "adgroup": "TOTAL"})
+        sl_ = _slice_for(d, sl, m)
+        rows, tot = sl_["rows"], sl_["totals"]
         released = store.is_released(d, m, sl)
         credited = effective_credit(d, m, sl) if released else None
         if not released:
@@ -663,8 +681,7 @@ async def publish(admin: str = Form(...), agency: str = Form(...),
             "agency": {"slug": sl, "name": ag["name"]},
             "month": m,
             "credited_incremental": credited,
-            "rows": rows, "totals": tot,
-            "days_with_data": len(covered),
+            **sl_,
             "published_at": datetime.now(timezone.utc).isoformat(
                 timespec="seconds"),
         })
@@ -809,6 +826,7 @@ async def receive(request: Request):
         "credited_incremental": payload.get("credited_incremental"),
         "rows": payload.get("rows") or [],
         "totals": payload.get("totals") or {},
+        "days": payload.get("days") or {},
         "days_with_data": payload.get("days_with_data") or 0,
         "published_at": payload.get("published_at") or "",
     })

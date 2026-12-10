@@ -1351,23 +1351,50 @@ tfoot td{font-weight:700;border-top:2px solid var(--ink);background:var(--surfac
 .note b{display:block;margin-bottom:2px}
 .wrap{overflow-x:auto}
 @media print{.bar{position:static}.btn,select{display:none}}
+/* ---- per-link chart ---- */
+.ch{display:flex;gap:var(--s4);align-items:center;flex-wrap:wrap;
+ background:var(--surface);border:1px solid var(--line);border-radius:var(--r);
+ padding:var(--s3) var(--s4)}
+.ch__s{flex:1 1 320px;min-width:260px;height:140px;overflow:visible}
+.ch__k{display:flex;flex-direction:column;gap:5px;min-width:190px}
+.ch__i{display:flex;align-items:baseline;gap:7px;font-size:var(--t-xs)}
+.ch__i i{width:9px;height:2px;border-radius:1px;flex:none;position:relative;top:-3px}
+.ch__l{color:var(--ink-2);min-width:74px}
+.ch__v{font-weight:650;color:var(--ink)}
+.ch__p{color:var(--ink-4);margin-left:auto}
+.ch__f{font-size:var(--t-xs);color:var(--ink-3);margin:6px 0 var(--s4);
+ max-width:72ch;line-height:1.5}
+.peek{font:650 var(--t-cap)/1 var(--f-ui);letter-spacing:.07em;
+ text-transform:uppercase;padding:4px 8px;border:1px solid var(--line-2);
+ border-radius:999px;background:var(--surface);color:var(--ink-3);cursor:pointer}
+.peek:hover{border-color:var(--accent);color:var(--accent)}
+tr.det td{background:var(--surface-2);padding:var(--s3) var(--s4)}
+
+/* ---- incremental still being worked out ---- */
+.pending{display:flex;align-items:center;gap:9px;margin:var(--s3) 0 2px;
+ font:600 var(--t-n2)/1.2 var(--f-ui);color:var(--ink-3)}
+.spin{width:14px;height:14px;border-radius:50%;flex:none;
+ border:2px solid var(--line-2);border-top-color:var(--accent);
+ animation:sp 820ms linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin{animation:none}}
+
 </style>
 <body data-token="__TOKEN_ATTR__" data-admin="0">
 <header class=bar>
   <div class=bar__r1>
     <span class=mark><i></i><span id=brand>Attribution Report</span></span>
     <div class=sp></div>
-    <label for=msel style="margin:0 6px 0 0">Month</label>
-    <select id=msel></select>
     <span class=chip id=stamp></span>
   </div>
+  <div class=bar__r2 id=range></div>
 </header>
 <main id=root></main>
 
 <script>
 "use strict";
 const TOKEN = document.body.dataset.token || "";
-let DATA = null, MONTH = "";
+let DATA = null, FROM = "", TO = "", OPEN = null;
 
 const $ = s => document.querySelector(s);
 function el(tag, attrs, text){
@@ -1376,18 +1403,36 @@ function el(tag, attrs, text){
   if (text != null) n.textContent = String(text);   /* never innerHTML */
   return n;
 }
-function add(parent, ...kids){ kids.forEach(k => k != null && parent.append(k)); return parent; }
+function svg(tag, attrs){
+  const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  if (attrs) for (const k in attrs) { if (attrs[k] != null) n.setAttribute(k, attrs[k]); }
+  return n;
+}
+function add(p, ...k){ k.forEach(x => x != null && p.append(x)); return p; }
 
-const m = n => (n == null || n === "" || !isFinite(n)) ? "\u2014"
-  : (n < 0 ? "\u2212" : "") + "$" + Math.abs(Number(n)).toLocaleString("en-US",
+const m = n => (n == null || n === "" || !isFinite(n)) ? "—"
+  : (n < 0 ? "−" : "") + "$" + Math.abs(Number(n)).toLocaleString("en-US",
       {minimumFractionDigits:2, maximumFractionDigits:2});
-const i0 = n => (n == null || !isFinite(n)) ? "\u2014" : Number(n).toLocaleString("en-US");
-const pc = n => (n == null || !isFinite(n)) ? "\u2014" : (n*100).toFixed(1) + "%";
-const monthName = s => {
-  if (!/^\d{4}-\d{2}$/.test(s)) return s;
-  const d = new Date(s + "-01T00:00:00Z");
-  return d.toLocaleDateString("en-GB", {month:"long", year:"numeric", timeZone:"UTC"});
-};
+const m0 = n => (n == null || !isFinite(n)) ? "—"
+  : "$" + Math.round(Number(n)).toLocaleString("en-US");
+const i0 = n => (n == null || !isFinite(n)) ? "—" : Number(n).toLocaleString("en-US");
+const pc = n => (n == null || !isFinite(n)) ? "—" : (n*100).toFixed(1) + "%";
+const dayAdd = (iso,k) => { const d=new Date(iso+"T00:00:00Z");
+  d.setUTCDate(d.getUTCDate()+k); return d.toISOString().slice(0,10); };
+const eachDay = (a,b) => { const out=[]; let d=a, g=0;
+  while (d <= b && g++ < 1200){ out.push(d); d = dayAdd(d,1);} return out; };
+const shortDate = iso => new Date(iso+"T00:00:00Z")
+  .toLocaleDateString("en-GB", {day:"numeric", month:"short", timeZone:"UTC"});
+
+/* Every published month, flattened into one day -> rows map, so the page can
+   be ranged across month boundaries instead of one month at a time. */
+function allDays(){
+  const out = {};
+  (DATA.periods || []).forEach(p => {
+    for (const day in (p.days || {})) out[day] = p.days[day];
+  });
+  return out;
+}
 
 async function load(){
   let r;
@@ -1400,16 +1445,13 @@ async function load(){
     return fail(r.status === 401 ? "That link is not valid." : "Could not load.", msg);
   }
   DATA = await r.json();
-  const sel = $("#msel");
-  sel.replaceChildren();
-  (DATA.months || []).forEach(mo => add(sel, el("option", {value:mo}, monthName(mo))));
-  MONTH = DATA.months && DATA.months.length ? DATA.months[0] : "";
-  sel.value = MONTH;
-  sel.onchange = () => { MONTH = sel.value; render(); };
   if (DATA.agency && DATA.agency.name) {
     $("#brand").textContent = DATA.agency.name;
-    document.title = DATA.agency.name + " \u2014 Attribution";
+    document.title = DATA.agency.name + " — Attribution";
   }
+  const days = Object.keys(allDays()).sort();
+  if (days.length) { FROM = FROM || days[0]; TO = TO || days[days.length-1]; }
+  drawRange(days);
   render();
 }
 
@@ -1420,9 +1462,120 @@ function fail(title, detail){
   add(root, b);
 }
 
-function period(){
-  if (!DATA || !DATA.periods) return null;
-  return DATA.periods.find(p => p.month === MONTH) || null;
+function drawRange(days){
+  const host = $("#range"); host.replaceChildren();
+  if (!days.length) return;
+  const lo = days[0], hi = days[days.length-1];
+  const mk = (lab, val, on) => {
+    const w = el("div");
+    add(w, el("label", null, lab));
+    const i = el("input", {type:"date", value:val, min:lo, max:hi});
+    i.onchange = () => { on(i.value); render(); };
+    add(w, i); return w;
+  };
+  add(host, mk("From", FROM, v => { FROM = v; if (FROM > TO) TO = FROM; }),
+            mk("To", TO, v => { TO = v; if (TO < FROM) FROM = TO; }));
+  const presets = el("div", {class:"presets"});
+  const set = (a,b,lab) => {
+    const btn = el("button", {type:"button"}, lab);
+    btn.setAttribute("aria-pressed", String(FROM === a && TO === b));
+    btn.onclick = () => { FROM = a; TO = b; drawRange(days); render(); };
+    return btn;
+  };
+  add(presets, set(hi, hi, "Latest day"),
+      set(dayAdd(hi,-6) < lo ? lo : dayAdd(hi,-6), hi, "7 days"),
+      set(dayAdd(hi,-29) < lo ? lo : dayAdd(hi,-29), hi, "30 days"),
+      set(lo, hi, "All"));
+  add(host, presets);
+}
+
+/* Sum this agency's own rows across the chosen range. */
+function aggregate(){
+  const days = allDays();
+  const by = new Map(), series = [];
+  eachDay(FROM, TO).forEach(day => {
+    const rows = days[day];
+    if (!rows) return;
+    let c=0,d=0,a=0,p=0,s=0,b=0;
+    rows.forEach(r => {
+      c+=r.clicks||0; d+=r.dpv||0; a+=r.atc||0; p+=r.purchases||0;
+      s+=r.sales||0; b+=r.brb||0;
+      const k = r.adgroup;
+      const t = by.get(k) || {adgroup:k, clicks:0,dpv:0,atc:0,purchases:0,sales:0,brb:0, days:[]};
+      t.clicks+=r.clicks||0; t.dpv+=r.dpv||0; t.atc+=r.atc||0;
+      t.purchases+=r.purchases||0; t.sales+=r.sales||0; t.brb+=r.brb||0;
+      t.days.push({date:day, clicks:r.clicks||0, dpv:r.dpv||0, atc:r.atc||0,
+                   purchases:r.purchases||0, sales:r.sales||0});
+      by.set(k, t);
+    });
+    series.push({date:day, clicks:c, dpv:d, atc:a, purchases:p, sales:s, brb:b});
+  });
+  const rows = [...by.values()].sort((x,y) => y.sales - x.sales || y.clicks - x.clicks);
+  const tot = rows.reduce((t,r) => ({clicks:t.clicks+r.clicks, dpv:t.dpv+r.dpv,
+    atc:t.atc+r.atc, purchases:t.purchases+r.purchases, sales:t.sales+r.sales,
+    brb:t.brb+r.brb}), {clicks:0,dpv:0,atc:0,purchases:0,sales:0,brb:0});
+  /* Product/ASIN comes from the monthly rows; carry it onto the ranged ones. */
+  const meta = new Map();
+  (DATA.periods || []).forEach(p => (p.rows||[]).forEach(r =>
+    meta.set(r.adgroup, {asin:r.asin, publisher:r.publisher})));
+  rows.forEach(r => Object.assign(r, meta.get(r.adgroup) || {}));
+  return {rows, tot, series};
+}
+
+const METRICS = [
+  {k:"clicks",    lab:"Clicks",     col:"#0B5D55", fmt:i0},
+  {k:"dpv",       lab:"Page views", col:"#B2762A", fmt:i0},
+  {k:"purchases", lab:"Purchases",  col:"#1F5FA8", fmt:i0},
+  {k:"sales",     lab:"Sales",      col:"#9E1C16", fmt:m0},
+];
+
+/* Each line is scaled to its own peak. Clicks in the dozens and sales in the
+   thousands share no axis, so plotting them raw would flatten one into the
+   floor. Shapes are comparable; the key carries the real figures. */
+function chart(days){
+  const W = 560, H = 140, PX = 6, PY = 10;
+  const wrap = el("div", {class:"ch"});
+  const s = svg("svg", {viewBox:`0 0 ${W} ${H}`, class:"ch__s",
+                        preserveAspectRatio:"none",
+                        role:"img", "aria-label":"performance over time"});
+  const n = days.length;
+  const x = i => PX + (n <= 1 ? (W-2*PX)/2 : i * (W-2*PX)/(n-1));
+  METRICS.forEach(mt => {
+    const mx = Math.max(...days.map(d => d[mt.k] || 0));
+    if (mx <= 0) return;
+    const y = v => H - PY - (v / mx) * (H - 2*PY);
+    const pts = days.map((d,i) => `${x(i).toFixed(1)},${y(d[mt.k]||0).toFixed(1)}`);
+    add(s, svg("polyline", {points: pts.join(" "), fill:"none",
+                            stroke: mt.col, "stroke-width":"1.6",
+                            "vector-effect":"non-scaling-stroke",
+                            "stroke-linejoin":"round", "stroke-linecap":"round"}));
+    const last = days[n-1];
+    add(s, svg("rect", {x:(x(n-1)-2).toFixed(1), y:(y(last[mt.k]||0)-2).toFixed(1),
+                        width:"4", height:"4", fill:mt.col,
+                        "vector-effect":"non-scaling-stroke"}));
+  });
+  add(wrap, s);
+
+  const key = el("div", {class:"ch__k"});
+  METRICS.forEach(mt => {
+    const tot = days.reduce((a,d) => a + (d[mt.k]||0), 0);
+    const peak = Math.max(...days.map(d => d[mt.k] || 0));
+    const row = el("div", {class:"ch__i"});
+    const sw = el("i"); sw.style.background = mt.col;
+    add(row, sw, el("span", {class:"ch__l"}, mt.lab),
+        el("span", {class:"ch__v num"}, mt.fmt(tot)),
+        el("span", {class:"ch__p num"}, "peak " + mt.fmt(peak)));
+    add(key, row);
+  });
+  add(wrap, key);
+
+  const foot = el("p", {class:"ch__f"});
+  foot.textContent = days.length + " day(s), " + shortDate(days[0].date) + " to "
+    + shortDate(days[n-1].date) + ". Each line is scaled to its own peak so the "
+    + "shapes can be compared; the totals beside the key are the real figures.";
+  const host = el("div");
+  add(host, wrap, foot);
+  return host;
 }
 
 function render(){
@@ -1430,31 +1583,32 @@ function render(){
   if (!DATA || !DATA.any_data) {
     const b = el("div", {class:"note"});
     add(b, el("b", null, "Nothing published yet."),
-           el("div", null, "Your report will appear here once the brand publishes a month."));
+           el("div", null, "Your report will appear here once the brand publishes."));
     return add(root, b);
   }
-  const p = period();
-  if (!p) return fail("That month is not available.", "Pick another month.");
-
-  $("#stamp").textContent = p.published_at
-    ? "published " + p.published_at.slice(0,10) : "";
+  const {rows, tot, series} = aggregate();
+  const credited = (DATA.periods || []).reduce((a,p) =>
+    p.credited_incremental == null ? a : a + p.credited_incremental, 0);
+  const anyCredit = (DATA.periods || []).some(p => p.credited_incremental != null);
+  const stamp = (DATA.periods || []).map(p => p.published_at).filter(Boolean).sort().pop();
+  $("#stamp").textContent = stamp ? "published " + stamp.slice(0,10) : "";
 
   const hero = el("div", {class:"hero"});
-  add(hero, el("h1", null, monthName(p.month)));
-  if (p.credited_incremental == null) {
-    add(hero, el("p", null,
-      "Attributed performance for your tracking links. Incremental credit for this "
-      + "month has not been finalised."));
+  add(hero, el("h1", null, shortDate(FROM) + " – " + shortDate(TO)));
+  if (!anyCredit) {
+    add(hero, el("p", null, "Incremental GMV"));
+    const row = el("div", {class:"pending"});
+    add(row, el("i", {class:"spin"}), el("span", null,
+      "Pulling incremental GMV — status loading"));
+    add(hero, row);
   } else {
-    add(hero, el("p", null, "Incremental revenue credited to you this month"));
-    const big = el("div", {class:"big"}, m(p.credited_incremental));
-    big.style.color = p.credited_incremental < 0 ? "var(--neg)" : "var(--ink)";
+    add(hero, el("p", null, "Incremental GMV credited to you"));
+    const big = el("div", {class:"big"}, m(credited));
+    big.style.color = credited < 0 ? "var(--neg)" : "var(--ink)";
     add(hero, big);
-    add(hero, el("p", null, "Agreed with the brand for " + monthName(p.month) + "."));
   }
   add(root, hero);
 
-  const t = p.totals || {};
   const kp = el("div", {class:"kpis"});
   const card = (label, value, sub) => {
     const c = el("div", {class:"kpi"});
@@ -1463,17 +1617,24 @@ function render(){
     return c;
   };
   add(kp,
-    card("Clicks", i0(t.clicks)),
-    card("Detail page views", i0(t.dpv), t.clicks ? pc(t.dpv/t.clicks) + " of clicks" : null),
-    card("Purchases", i0(t.purchases), t.clicks ? pc(t.purchases/t.clicks) + " of clicks" : null),
-    card("Attributed sales", m(t.sales),
-         t.purchases ? "AOV " + m(t.sales/t.purchases) : null));
+    card("Clicks", i0(tot.clicks)),
+    card("Detail page views", i0(tot.dpv),
+         tot.clicks ? pc(tot.dpv/tot.clicks) + " of clicks" : null),
+    card("Purchases", i0(tot.purchases),
+         tot.clicks ? pc(tot.purchases/tot.clicks) + " of clicks" : null),
+    card("Attributed sales", m(tot.sales),
+         tot.purchases ? "AOV " + m(tot.sales/tot.purchases) : null));
   add(root, kp);
 
-  if (!p.rows || !p.rows.length) {
+  if (series.length > 1) {
+    add(root, el("h2", null, "All links over time"));
+    add(root, chart(series));
+  }
+
+  if (!rows.length) {
     const b = el("div", {class:"note"});
-    add(b, el("b", null, "No traffic recorded for this month."),
-           el("div", null, "Your tags are live. Nothing has been driven through them yet."));
+    add(b, el("b", null, "No traffic recorded in this range."),
+           el("div", null, "Your tags are live. Try a wider date range."));
     return add(root, b);
   }
 
@@ -1481,11 +1642,11 @@ function render(){
   const wrap = el("div", {class:"wrap"});
   const tbl = el("table");
   const thead = el("thead"), tr = el("tr");
-  ["Ad group","Product","Clicks","DPV","Add to cart","Purchases","CVR","Sales","AOV","$/click"]
+  ["Ad group","Product","Clicks","DPV","Add to cart","Purchases","CVR","Sales","AOV","$/click",""]
     .forEach(h => add(tr, el("th", null, h)));
   add(thead, tr); add(tbl, thead);
   const tb = el("tbody");
-  p.rows.forEach(r => {
+  rows.forEach(r => {
     const row = el("tr");
     const first = el("td");
     add(first, el("div", null, r.adgroup));
@@ -1494,33 +1655,44 @@ function render(){
       sub.style.cssText = "font-weight:400;font-size:var(--t-xs);color:var(--ink-3)";
       add(first, sub);
     }
-    add(row, first, el("td", null, r.asin || "\u2014"),
+    add(row, first, el("td", null, r.asin || "—"),
         el("td", null, i0(r.clicks)), el("td", null, i0(r.dpv)),
         el("td", null, i0(r.atc)), el("td", null, i0(r.purchases)),
-        el("td", null, r.clicks ? pc(r.purchases/r.clicks) : "\u2014"),
+        el("td", null, r.clicks ? pc(r.purchases/r.clicks) : "—"),
         el("td", null, m(r.sales)),
-        el("td", null, r.purchases ? m(r.sales/r.purchases) : "\u2014"),
-        el("td", null, r.clicks ? m(r.sales/r.clicks) : "\u2014"));
+        el("td", null, r.purchases ? m(r.sales/r.purchases) : "—"),
+        el("td", null, r.clicks ? m(r.sales/r.clicks) : "—"));
+    const act = el("td");
+    const open = OPEN === r.adgroup;
+    const btn = el("button", {class:"peek", type:"button"},
+                   open ? "hide" : "click me");
+    btn.onclick = () => { OPEN = open ? null : r.adgroup; render(); };
+    add(act, btn); add(row, act);
     add(tb, row);
+
+    if (open) {
+      const det = el("tr", {class:"det"});
+      const cell = el("td", {colspan:"11"});
+      const filled = eachDay(FROM, TO).map(day => {
+        const hit = r.days.find(x => x.date === day);
+        return hit || {date:day, clicks:0, dpv:0, atc:0, purchases:0, sales:0};
+      });
+      add(cell, chart(filled));
+      add(det, cell); add(tb, det);
+    }
   });
   add(tbl, tb);
   const tf = el("tfoot"), ftr = el("tr");
   add(ftr, el("td", null, "TOTAL"), el("td", null, ""),
-      el("td", null, i0(t.clicks)), el("td", null, i0(t.dpv)),
-      el("td", null, i0(t.atc)), el("td", null, i0(t.purchases)),
-      el("td", null, t.clicks ? pc(t.purchases/t.clicks) : "\u2014"),
-      el("td", null, m(t.sales)),
-      el("td", null, t.purchases ? m(t.sales/t.purchases) : "\u2014"),
-      el("td", null, t.clicks ? m(t.sales/t.clicks) : "\u2014"));
+      el("td", null, i0(tot.clicks)), el("td", null, i0(tot.dpv)),
+      el("td", null, i0(tot.atc)), el("td", null, i0(tot.purchases)),
+      el("td", null, tot.clicks ? pc(tot.purchases/tot.clicks) : "—"),
+      el("td", null, m(tot.sales)),
+      el("td", null, tot.purchases ? m(tot.sales/tot.purchases) : "—"),
+      el("td", null, tot.clicks ? m(tot.sales/tot.clicks) : "—"),
+      el("td", null, ""));
   add(tf, ftr); add(tbl, tf);
   add(wrap, tbl); add(root, wrap);
-
-  const foot = el("p");
-  foot.style.cssText = "color:var(--ink-3);font-size:var(--t-xs);margin-top:var(--s4)";
-  foot.textContent = "Figures cover " + (p.days_with_data || 0)
-    + " day(s) of recorded attribution in " + monthName(p.month)
-    + ". Published by the brand; this report is read-only.";
-  add(root, foot);
 }
 
 load();
